@@ -1,0 +1,81 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function userPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function isStaff() { return signedIn() && exists(userPath()); }
+    function isAdmin() { return isStaff() && get(userPath()).data.role == 'admin'; }
+    function isAssigned(key) { return isStaff() && key in get(userPath()).data.get('assigned', []); }
+    function isLocked(examId, classId) {
+      return classId in get(/databases/$(database)/documents/exams/$(examId)).data.get('lockedClasses', []);
+    }
+    function okStr(v, max) { return v is string && v.size() <= max; }
+    function admissionOpen() {
+      return !exists(/databases/$(database)/documents/site/main)
+        || get(/databases/$(database)/documents/site/main).data.get('admissionOpen', true) == true;
+    }
+    function validApplication(d, id) {
+      return d.keys().hasOnly(['appNo','name','father','mother','dob','classId','className','mode','phone','address','prevSchool','note','status','createdAt'])
+        && d.keys().hasAll(['appNo','name','father','mother','dob','classId','className','mode','phone','address','prevSchool','note','status','createdAt'])
+        && d.appNo == id && d.appNo.matches('^[0-9A-F]{8}$')
+        && d.status == 'new' && d.createdAt == request.time
+        && okStr(d.name, 100) && d.name.size() > 0
+        && okStr(d.father, 100) && d.father.size() > 0
+        && okStr(d.mother, 100)
+        && d.dob.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && okStr(d.classId, 60) && d.classId.size() > 0
+        && okStr(d.className, 100)
+        && d.mode in ['আবাসিক', 'অনাবাসিক', 'ডে-কেয়ার']
+        && d.phone.matches('^01[3-9][0-9]{8}$')
+        && okStr(d.address, 300) && d.address.size() > 0
+        && okStr(d.prevSchool, 150)
+        && okStr(d.note, 500);
+    }
+
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list, write: if isAdmin();
+    }
+
+    // ওয়েবসাইটের লেখা: সবাই পড়তে পারে, বদলাতে পারে শুধু অ্যাডমিন
+    match /site/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /notices/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /gallery/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /galleryFull/{id} { allow read: if true; allow write: if isAdmin(); }
+
+    // ভর্তি আবেদন: যে কেউ একবার জমা দিতে পারে, দেখতে ও বদলাতে পারে শুধু অ্যাডমিন
+    match /applications/{id} {
+      allow create: if admissionOpen() && validApplication(request.resource.data, id);
+      allow read, update, delete: if isAdmin();
+    }
+
+    match /settings/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /classes/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /exams/{id} { allow read: if true; allow write: if isAdmin(); }
+    match /students/{id} { allow read, write: if isAdmin(); }
+    match /enrollments/{id} { allow read: if isStaff(); allow write: if isAdmin(); }
+
+    match /marks/{markId} {
+      allow read: if isAdmin() || isAssigned(markId.split('__')[1] + '__' + markId.split('__')[2]);
+      allow create, update: if
+        markId == request.resource.data.examId + '__' + request.resource.data.classId + '__' + request.resource.data.subjectId
+        && (isAdmin() || isAssigned(request.resource.data.classId + '__' + request.resource.data.subjectId))
+        && !isLocked(request.resource.data.examId, request.resource.data.classId);
+      allow delete: if false;
+    }
+
+    // ফলাফল: যে কেউ একটি করে দেখতে পারবে, পুরো তালিকা শুধু অ্যাডমিন
+    match /results/{id} {
+      allow get: if true;
+      allow list, write: if isAdmin();
+    }
+
+    // পরিবর্তনের রেকর্ড: লেখা যায়, বদলানো বা মোছা যায় না
+    match /logs/{id} {
+      allow create: if isStaff() && request.resource.data.by == request.auth.uid
+        && request.resource.data.at == request.time;
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+  }
+}
