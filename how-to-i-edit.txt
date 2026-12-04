@@ -1,0 +1,21 @@
+deepseek 
+seed teacher
+teacher page change (edit delete)
+mark page update (profile name , list button)
+
+gemini
+
+kon file ki kaj kore 
+
+pwa (not complte)
+
+login page 
+
+auth .js 
+app/admin/classes/page.js
+
+admin/exams
+
+claude 
+
+cloudnary setup (runnig)

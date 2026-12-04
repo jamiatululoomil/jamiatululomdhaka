@@ -1,22 +1,37 @@
 "use client";
 import { useEffect, useState } from "react";
-import { addDoc, collection, doc, updateDoc } from "firebase/firestore";
+import { addDoc, collection, deleteDoc, doc, updateDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { getClasses } from "@/lib/data";
 import { toEn } from "@/lib/result.mjs";
 import { useAction } from "@/components/ui";
 
-function ClassCard({ cls }) {
+function ClassCard({ cls, onDeleted }) {
   const [name, setName] = useState(cls.name);
   const [subjects, setSubjects] = useState(cls.subjects || []);
   const { busy, run, view } = useAction();
   const edit = (i, key, value) => setSubjects(subjects.map((s, j) => (j === i ? { ...s, [key]: value } : s)));
 
   const save = () => run(async () => {
-    const clean = subjects.map((s) => ({ id: s.id, name: s.name.trim(), full: Number(toEn(s.full)), pass: Number(toEn(s.pass) || NaN) }));
-    if (!name.trim() || clean.some((s) => !s.name || !(s.full > 0) || !(s.pass >= 0 && s.pass <= s.full))) throw new Error("নাম, পূর্ণ নম্বর ও পাস নম্বর ঠিকমতো দিন।");
+    const clean = subjects.map((s) => ({
+      id: s.id,
+      name: s.name.trim(),
+      full: Number(toEn(s.full)),
+      pass: Number(toEn(s.pass) || NaN),
+    }));
+    if (!name.trim() || clean.some((s) => !s.name || !(s.full > 0) || !(s.pass >= 0 && s.pass <= s.full))) {
+      throw new Error("নাম, পূর্ণ নম্বর ও পাস নম্বর ঠিকমতো দিন।");
+    }
     await updateDoc(doc(db, "classes", cls.id), { name: name.trim(), subjects: clean });
   }, "সংরক্ষণ হয়েছে।");
+
+  const removeClass = () => {
+    if (!confirm(`"${cls.name}" জামাতটি স্থায়ীভাবে ডিলিট করবেন?`)) return;
+    run(async () => {
+      await deleteDoc(doc(db, "classes", cls.id));
+      await onDeleted();
+    }, "জামাত ডিলিট হয়েছে।");
+  };
 
   return (
     <div className="card">
@@ -26,12 +41,23 @@ function ClassCard({ cls }) {
           <label>কিতাব<input value={s.name} onChange={(e) => edit(i, "name", e.target.value)} /></label>
           <label>পূর্ণ<input className="small" value={s.full} onChange={(e) => edit(i, "full", e.target.value)} /></label>
           <label>পাস<input className="small" value={s.pass} onChange={(e) => edit(i, "pass", e.target.value)} /></label>
-          <button className="danger" onClick={() => confirm("কিতাবটি বাদ দেবেন? এর নম্বর আর হিসাবে আসবে না।") && setSubjects(subjects.filter((_, j) => j !== i))}>বাদ</button>
+          <button
+            className="danger"
+            onClick={() => confirm("কিতাবটি বাদ দেবেন? এর নম্বর আর হিসাবে আসবে না।") && setSubjects(subjects.filter((_, j) => j !== i))}
+          >
+            বাদ
+          </button>
         </div>
       ))}
       <p className="row">
-        <button className="secondary" onClick={() => setSubjects([...subjects, { id: Math.random().toString(36).slice(2, 10), name: "", full: 100, pass: 35 }])}>+ কিতাব</button>
+        <button
+          className="secondary"
+          onClick={() => setSubjects([...subjects, { id: Math.random().toString(36).slice(2, 10), name: "", full: 100, pass: 35 }])}
+        >
+          + কিতাব
+        </button>
         <button disabled={busy} onClick={save}>সংরক্ষণ</button>
+        <button className="danger" disabled={busy} onClick={removeClass}>জামাত ডিলিট</button>
       </p>
       {view}
     </div>
@@ -63,7 +89,7 @@ export default function Classes() {
         <button disabled={busy}>যোগ করুন</button>
       </form>
       {view}
-      {classes.map((c) => <ClassCard key={c.id} cls={c} />)}
+      {classes.map((c) => <ClassCard key={c.id} cls={c} onDeleted={load} />)}
     </>
   );
 }

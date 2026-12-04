@@ -47,7 +47,6 @@ function Entry({ exam, cls, subject }) {
     setDirty(false);
   }, "নম্বর সংরক্ষণ হয়েছে।");
 
-  // Enter চাপলে পরের ছাত্রের ঘরে যাবে
   const next = (e) => {
     if (e.key !== "Enter") return;
     const all = [...document.querySelectorAll("input[data-score]")];
@@ -84,6 +83,7 @@ function Marks() {
   const [classes, setClasses] = useState([]);
   const [sel, setSel] = useState({ exam: "", cls: "", subject: "" });
   const { run, view } = useAction();
+
   useEffect(() => {
     run(async () => {
       const [e, c] = await Promise.all([getExams(), getClasses()]);
@@ -95,6 +95,22 @@ function Marks() {
   const allowed = (c, s) => profile.role === "admin" || profile.assigned?.includes(`${c.id}__${s.id}`);
   const exam = exams.find((e) => e.id === sel.exam);
   const myClasses = classes.filter((c) => c.subjects?.some((s) => allowed(c, s)));
+
+  // শিক্ষকের অধীনে থাকা সব কিতাবের সাথে পরীক্ষাগুলোর কম্বিনেশন তৈরি
+  const myAssignedItems = exams.flatMap((e) =>
+    myClasses.flatMap((c) =>
+      c.subjects.filter((s) => allowed(c, s)).map((s) => ({ exam: e, cls: c, subject: s }))
+    )
+  );
+
+  // লিস্ট থেকে ক্লিক করলে পরীক্ষা, জামাত ও কিতাব একসাথে সিলেক্ট হবে
+  const selectFromList = (examItem, cls, subject) => {
+    setSel({ exam: examItem.id, cls: cls.id, subject: subject.id });
+    setTimeout(() => {
+      document.querySelector(".entry-section")?.scrollIntoView({ behavior: "smooth" });
+    }, 100);
+  };
+
   const cls = myClasses.find((c) => c.id === sel.cls);
   const subjects = cls?.subjects.filter((s) => allowed(cls, s)) || [];
   const subject = subjects.find((s) => s.id === sel.subject);
@@ -102,13 +118,49 @@ function Marks() {
   return (
     <>
       <h1>নম্বর এন্ট্রি</h1>
+
+      {/* শিক্ষকের প্রোফাইল এবং পরীক্ষা সহ কিতাবের লিস্ট */}
+      {profile && (
+        <div className="card" style={{ marginBottom: "16px" }}>
+          <h2>স্বাগতম, {profile.name || "শিক্ষক"}</h2>
+          <p className="muted" style={{ marginBottom: "12px" }}>
+            {profile.email && <>📧 {profile.email}</>} 
+            {profile.phone && <> | 📞 {profile.phone}</>}
+          </p>
+          
+          <h3 style={{ fontSize: "1rem", marginBottom: "8px" }}>আপনার অধীনে থাকা কিতাবসমূহ (নম্বর দিতে ক্লিক করুন):</h3>
+          {myAssignedItems.length === 0 ? (
+            <p className="msg error">আপনার নামে কোনো কিতাব এখনো বরাদ্দ করা হয়নি। অ্যাডমিনের সাথে যোগাযোগ করুন।</p>
+          ) : (
+            <div className="row" style={{ gap: "8px", flexWrap: "wrap" }}>
+              {myAssignedItems.map(({ exam, cls, subject }, i) => {
+                const isActive = sel.exam === exam.id && sel.cls === cls.id && sel.subject === subject.id;
+                return (
+                  <button 
+                    key={`${exam.id}-${cls.id}-${subject.id}-${i}`} 
+                    className={isActive ? "" : "secondary"}
+                    style={{ padding: "6px 12px", fontSize: "0.9rem", textAlign: "left" }}
+                    onClick={() => selectFromList(exam, cls, subject)}
+                  >
+                    <div style={{ fontSize: "0.75rem", opacity: 0.8, marginBottom: "2px" }}>{exam.name} ({toBn(exam.session)})</div>
+                    <b>{cls.name}</b> - {subject.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="card row">
-        <Select label="পরীক্ষা" value={sel.exam} onChange={(v) => setSel({ ...sel, exam: v })} options={exams.map((e) => ({ value: e.id, label: `${e.name} (${toBn(e.session)})` }))} />
+        <Select label="পরীক্ষা" value={sel.exam} onChange={(v) => setSel({ ...sel, exam: v, cls: "", subject: "" })} options={exams.map((e) => ({ value: e.id, label: `${e.name} (${toBn(e.session)})` }))} />
         <Select label="জামাত" value={sel.cls} onChange={(v) => setSel({ ...sel, cls: v, subject: "" })} options={myClasses.map((c) => ({ value: c.id, label: c.name }))} />
         <Select label="কিতাব" value={sel.subject} onChange={(v) => setSel({ ...sel, subject: v })} options={subjects.map((s) => ({ value: s.id, label: s.name }))} />
       </div>
       {view}
-      {exam && cls && subject && <Entry key={`${exam.id}-${cls.id}-${subject.id}`} exam={exam} cls={cls} subject={subject} />}
+      <div className="entry-section">
+        {exam && cls && subject && <Entry key={`${exam.id}-${cls.id}-${subject.id}`} exam={exam} cls={cls} subject={subject} />}
+      </div>
     </>
   );
 }
