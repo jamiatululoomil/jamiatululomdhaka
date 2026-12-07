@@ -114,9 +114,21 @@ function buildSummary(rows = []) {
       stats.mumtaz += 1;
     } else if (norm.includes("১ম") || norm.includes("1st") || norm.includes("প্রথম")) {
       stats.first += 1;
-    } else if (norm.includes("২য়") || norm.includes("২য়") || norm.includes("2nd") || norm.includes("দ্বিতীয়") || norm.includes("দ্বিতীয়")) {
+    } else if (
+      norm.includes("২য়") ||
+      norm.includes("২য়") ||
+      norm.includes("2nd") ||
+      norm.includes("দ্বিতীয়") ||
+      norm.includes("দ্বিতীয়")
+    ) {
       stats.second += 1;
-    } else if (norm.includes("৩য়") || norm.includes("৩য়") || norm.includes("3rd") || norm.includes("তৃতীয়") || norm.includes("তৃতীয়")) {
+    } else if (
+      norm.includes("৩য়") ||
+      norm.includes("৩য়") ||
+      norm.includes("3rd") ||
+      norm.includes("তৃতীয়") ||
+      norm.includes("তৃতীয়")
+    ) {
       stats.third += 1;
     } else if (norm.includes("ফেল") || norm.includes("fail") || norm.includes("রাসিব")) {
       stats.fail += 1;
@@ -150,7 +162,7 @@ function TabulationPrintSheet({
 
   return (
     <div className="samen-print-wrapper">
-      <style jsx global>{`
+      <style>{`
         .samen-print-wrapper {
           font-family: "Hind Siliguri", "Noto Serif Bengali", serif;
           color: #000000;
@@ -1161,25 +1173,11 @@ export default function Exams() {
           {allSheets ? (
             preview.rows.map((r) => (
               <div key={r.studentId} style={{ breakAfter: "page" }}>
-                <Marksheet
-                  r={{
-                    ...r,
-                    madrasaName: preview.settings.madrasaName,
-                    examName: currentExam.name,
-                    session: currentExam.session,
-                    className: preview.cls.name,
-                  }}
-                />
+                <Marksheet ...r, className: currentExam.name, currentExam.session, examName: madrasaName: preview.cls.name, preview.settings.madrasaName, r="{{" session: }}/>
               </div>
             ))
           ) : (
-            <TabulationPrintSheet
-              madrasaName={preview.settings.madrasaName}
-              examTitle={`${currentExam.name} ${toBn(currentExam.session)} হিজরী`}
-              className={preview.cls.name}
-              subjects={preview.cls.subjects}
-              rows={preview.rows}
-            />
+            <TabulationPrintSheet ${toBn(currentExam.session)} className="{preview.cls.name}" examTitle="{`${currentExam.name}" madrasaName="{preview.settings.madrasaName}" rows="{preview.rows}" subjects="{preview.cls.subjects}" হিজরী`}/>
           )}
           <p className="muted no-print">
             এটি বর্তমান নম্বর ও সেটিংস থেকে হিসাব করা। প্রকাশিত ফলাফল বদলাতে আগে বাতিল করে আবার প্রকাশ করুন।
@@ -1190,5 +1188,3 @@ export default function Exams() {
   );
 }
 ```[cite: 3, 5]
-
-এখন আপনার আগের সব ফাংশন, স্টেট ও বাটন অপরিবর্তিত রয়েছে, এবং শুধু ফলাফল শিটের প্রিন্ট ভিউটি `.docx` ফরম্যাট অনুযায়ী রূপান্তরিত হয়েছে[cite: 3, 5]।
