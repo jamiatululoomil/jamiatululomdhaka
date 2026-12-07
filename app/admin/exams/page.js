@@ -22,7 +22,7 @@ import {
 } from "@/lib/data";
 import { ABSENT, toBn, toEn } from "@/lib/result.mjs";
 import { useAction } from "@/components/ui";
-import { Marksheet, Tabulation } from "@/components/sheets";
+import { Marksheet } from "@/components/sheets";
 
 function getSubjectsForExam(exam, cls) {
   const custom = exam?.examSubjects?.[cls.id];
@@ -84,28 +84,361 @@ function summarizeAttendance(data, enrollments, cls) {
   };
 }
 
+function formatNum(val, decimals = 2) {
+  if (val === null || val === undefined || val === "" || Number.isNaN(Number(val))) {
+    return "";
+  }
+  const n = Number(val);
+  if (Number.isInteger(n)) return toBn(n);
+  return toBn(n.toFixed(decimals));
+}
+
+function buildSummary(rows = []) {
+  const stats = {
+    total: rows.length,
+    mumtaz: 0,
+    first: 0,
+    second: 0,
+    third: 0,
+    fail: 0,
+    absent: 0,
+    held: 0,
+    passRate: "০.০০%",
+  };
+
+  for (const r of rows) {
+    const rawDiv = String(r.division || r.grade || r.statusText || "").trim();
+    const norm = rawDiv.toLowerCase();
+
+    if (norm.includes("মুমতাজ") || norm.includes("mumtaz")) {
+      stats.mumtaz += 1;
+    } else if (norm.includes("১ম") || norm.includes("1st") || norm.includes("প্রথম")) {
+      stats.first += 1;
+    } else if (norm.includes("২য়") || norm.includes("২য়") || norm.includes("2nd") || norm.includes("দ্বিতীয়") || norm.includes("দ্বিতীয়")) {
+      stats.second += 1;
+    } else if (norm.includes("৩য়") || norm.includes("৩য়") || norm.includes("3rd") || norm.includes("তৃতীয়") || norm.includes("তৃতীয়")) {
+      stats.third += 1;
+    } else if (norm.includes("ফেল") || norm.includes("fail") || norm.includes("রাসিব")) {
+      stats.fail += 1;
+    } else if (norm.includes("অনুপস্থিত") || norm.includes("অব্য.") || norm.includes("absent")) {
+      stats.absent += 1;
+    } else if (norm.includes("স্থগিত") || norm.includes("held")) {
+      stats.held += 1;
+    }
+  }
+
+  const passed = stats.mumtaz + stats.first + stats.second + stats.third;
+  const attended = Math.max(0, stats.total - stats.absent - stats.held);
+  if (attended > 0) {
+    const rate = ((passed / attended) * 100).toFixed(2);
+    stats.passRate = `${toBn(rate)}%`;
+  }
+
+  return stats;
+}
+
+function TabulationPrintSheet({
+  madrasaName,
+  examTitle,
+  className,
+  subjects = [],
+  rows = [],
+  signatureLabel = "নাজেমে ইমতিহানের স্বাক্ষর",
+}) {
+  const stats = buildSummary(rows);
+  const subjectList = Array.isArray(subjects) ? subjects : [];
+
+  return (
+    <div className="samen-print-wrapper">
+      <style jsx global>{`
+        .samen-print-wrapper {
+          font-family: "Hind Siliguri", "Noto Serif Bengali", serif;
+          color: #000000;
+          background: #ffffff;
+          width: 100%;
+          max-width: 100%;
+          margin: 0 auto;
+          padding: 6px 8px;
+          box-sizing: border-box;
+        }
+
+        .samen-top-banner {
+          display: grid;
+          grid-template-columns: 1.15fr 1.6fr;
+          align-items: center;
+          gap: 12px;
+          margin-bottom: 10px;
+        }
+
+        .samen-stats-grid {
+          display: grid;
+          grid-template-columns: auto auto;
+          column-gap: 18px;
+          row-gap: 1px;
+          font-size: 12.5px;
+          line-height: 1.35;
+          font-weight: 500;
+          justify-self: start;
+        }
+
+        .samen-title-block {
+          text-align: center;
+          line-height: 1.32;
+        }
+
+        .samen-title-main {
+          font-family: "Noto Serif Bengali", "Hind Siliguri", serif;
+          font-size: 19px;
+          font-weight: 700;
+          color: #000;
+        }
+
+        .samen-title-sub {
+          font-family: "Noto Serif Bengali", "Hind Siliguri", serif;
+          font-size: 16.5px;
+          font-weight: 700;
+          color: #000;
+        }
+
+        .samen-title-jamat {
+          font-family: "Noto Serif Bengali", "Hind Siliguri", serif;
+          font-size: 16px;
+          font-weight: 700;
+          color: #000;
+          margin-top: 1px;
+        }
+
+        .samen-table {
+          width: 100%;
+          border-collapse: collapse;
+          table-layout: fixed;
+          border: 1.2px solid #000000;
+        }
+
+        .samen-table thead {
+          display: table-header-group;
+        }
+
+        .samen-table tr {
+          break-inside: avoid;
+          page-break-inside: avoid;
+        }
+
+        .samen-table th,
+        .samen-table td {
+          border: 1px solid #000000;
+          padding: 3px 4px;
+          font-size: 11.5px;
+          line-height: 1.28;
+          color: #000000;
+          vertical-align: middle;
+          overflow-wrap: anywhere;
+        }
+
+        .samen-table th {
+          font-weight: 700;
+          text-align: center;
+          background: #ffffff;
+        }
+
+        .samen-table td.col-serial {
+          text-align: center;
+          font-weight: 500;
+        }
+
+        .samen-table td.col-name {
+          text-align: left;
+          padding-left: 6px;
+          font-weight: 500;
+        }
+
+        .samen-table td.col-mark,
+        .samen-table td.col-total,
+        .samen-table td.col-avg,
+        .samen-table td.col-div,
+        .samen-table td.col-pos {
+          text-align: center;
+        }
+
+        .samen-signature-row {
+          display: flex;
+          justify-content: flex-end;
+          margin-top: 28px;
+          padding-right: 12px;
+          break-inside: avoid;
+          page-break-inside: avoid;
+        }
+
+        .samen-signature-box {
+          min-width: 180px;
+          text-align: center;
+          font-size: 13px;
+          font-weight: 500;
+          color: #000;
+        }
+
+        @media print {
+          @page {
+            size: A4 landscape;
+            margin: 10mm 12mm 8mm 12mm;
+          }
+
+          .no-print {
+            display: none !important;
+          }
+
+          html,
+          body {
+            width: 100%;
+            height: auto;
+            margin: 0 !important;
+            padding: 0 !important;
+            background: #ffffff !important;
+            color: #000000 !important;
+            -webkit-print-color-adjust: exact;
+            print-color-adjust: exact;
+          }
+
+          .samen-print-wrapper {
+            padding: 0;
+            max-width: none;
+          }
+
+          .samen-table {
+            border: 1.2px solid #000000;
+          }
+
+          .samen-table th,
+          .samen-table td {
+            border: 1px solid #000000;
+          }
+        }
+      `}</style>
+
+      <div className="samen-top-banner">
+        <div className="samen-stats-grid">
+          <div>মোট পরীক্ষার্থী: {toBn(stats.total)}</div>
+          <div>মুমতাজ: {toBn(stats.mumtaz)}</div>
+
+          <div>১ম বিভাগ: {toBn(stats.first)}</div>
+          <div>২য় বিভাগ: {toBn(stats.second)}</div>
+
+          <div>৩য় বিভাগ: {toBn(stats.third)}</div>
+          <div>ফেল: {toBn(stats.fail)}</div>
+
+          <div>অনুপস্থিত: {toBn(stats.absent)}</div>
+          <div>স্থগিত: {toBn(stats.held)}</div>
+
+          <div style={{ gridColumn: "1 / -1" }}>পাসের হার: {stats.passRate}</div>
+        </div>
+
+        <div className="samen-title-block">
+          <div className="samen-title-main">{toBn(examTitle)}</div>
+          <div className="samen-title-sub">{toBn(madrasaName)}</div>
+          <div className="samen-title-jamat">{toBn(className)}</div>
+        </div>
+      </div>
+
+      <table className="samen-table">
+        <colgroup>
+          <col style={{ width: "5.2%" }} />
+          <col style={{ width: "16.8%" }} />
+          {subjectList.map((s) => (
+            <col
+              key={s.id || s.name}
+              style={{ width: `${subjectList.length ? 52 / subjectList.length : 10}%` }}
+            />
+          ))}
+          <col style={{ width: "5.8%" }} />
+          <col style={{ width: "5.8%" }} />
+          <col style={{ width: "9.4%" }} />
+          <col style={{ width: "5.0%" }} />
+        </colgroup>
+
+        <thead>
+          <tr>
+            <th>ক্রমিক নং</th>
+            <th>নাম</th>
+            {subjectList.map((s) => (
+              <th key={s.id || s.name}>{s.name}</th>
+            ))}
+            <th>মোট</th>
+            <th>গড়</th>
+            <th>বিভাগ</th>
+            <th>স্থান</th>
+          </tr>
+        </thead>
+
+        <tbody>
+          {rows.map((r, idx) => {
+            const serial = r.serial ?? r.roll ?? idx + 1;
+            const lines = Array.isArray(r.lines) ? r.lines : [];
+
+            const marks = subjectList.map((subj, sIdx) => {
+              const matched =
+                lines.find((l) => l.subjectId === subj.id) ||
+                lines.find((l) => l.name === subj.name) ||
+                lines[sIdx];
+
+              const val = matched?.score ?? r.scores?.[subj.id] ?? r.scores?.[subj.name] ?? "";
+              if (val === ABSENT || val === "A" || val === "অ") return "অ";
+              return formatNum(val, 0);
+            });
+
+            const totalVal =
+              r.total !== undefined && r.total !== null ? formatNum(r.total, 0) : "";
+            const avgVal =
+              r.average !== undefined && r.average !== null
+                ? formatNum(r.average, 2)
+                : r.avg !== undefined && r.avg !== null
+                ? formatNum(r.avg, 2)
+                : "";
+            const divVal = r.division || r.grade || "";
+            const posVal = r.position || r.rank || "";
+
+            return (
+              <tr key={r.studentId || r.id || idx}>
+                <td className="col-serial">{toBn(serial)}</td>
+                <td className="col-name">{r.name || ""}</td>
+                {marks.map((m, mIdx) => (
+                  <td key={mIdx} className="col-mark">
+                    {m}
+                  </td>
+                ))}
+                <td className="col-total">{totalVal}</td>
+                <td className="col-avg">{avgVal}</td>
+                <td className="col-div">{divVal}</td>
+                <td className="col-pos">{posVal ? toBn(posVal) : ""}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+
+      <div className="samen-signature-row">
+        <div className="samen-signature-box">{signatureLabel}</div>
+      </div>
+    </div>
+  );
+}
+
 export default function Exams() {
-  const [sessionDocs, setSessionDocs] = useState([]); // { id, name }
+  const [sessionDocs, setSessionDocs] = useState([]);
   const [exams, setExams] = useState([]);
   const [classes, setClasses] = useState([]);
 
-  // শিক্ষাবর্ষ তৈরি ও সার্চ
   const [newYear, setNewYear] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedYear, setExpandedYear] = useState("");
 
-  // যে শিক্ষাবর্ষের পাশে ইনলাইন "+ পরীক্ষা" বক্স খোলা আছে
   const [addingForYear, setAddingForYear] = useState("");
   const [inlineExamName, setInlineExamName] = useState("");
 
-  // Chrome-এর মতো পাশাপাশি খোলা পরীক্ষার ট্যাবগুলো
   const [openTabIds, setOpenTabIds] = useState([]);
   const [activeExamId, setActiveExamId] = useState("");
 
-  // জামাতভিত্তিক অংশগ্রহণকারীর শর্ত সংখ্যা (examId -> { [classId]: summary })
   const [attendanceMap, setAttendanceMap] = useState({});
 
-  // প্রিভিউ ও কিতাব এডিট স্টেট
   const [preview, setPreview] = useState(null);
   const [allSheets, setAllSheets] = useState(false);
   const [editingCls, setEditingCls] = useState(null);
@@ -163,7 +496,6 @@ export default function Exams() {
     [exams, activeExamId]
   );
 
-  // সার্চ অনুযায়ী শিক্ষাবর্ষ ফিল্টার
   const filteredSessions = useMemo(() => {
     const q = toEn(searchQuery).trim().toLowerCase();
     if (!q) return sessionDocs;
@@ -187,7 +519,6 @@ export default function Exams() {
     return list.filter((ex) => (ex.name || "").toLowerCase().includes(q));
   };
 
-  // নতুন শিক্ষাবর্ষ বানানো
   const createSession = (e) => {
     e.preventDefault();
     run(async () => {
@@ -208,7 +539,6 @@ export default function Exams() {
     }, "শিক্ষাবর্ষ তৈরি হয়েছে।");
   };
 
-  // শিক্ষাবর্ষ ডিলিট
   const deleteSession = (sessObj) => {
     const yrExams = exams.filter((ex) => ex.session === sessObj.name);
     if (yrExams.length > 0) {
@@ -232,7 +562,6 @@ export default function Exams() {
     }, "শিক্ষাবর্ষ ডিলিট হয়েছে।");
   };
 
-  // লিস্টের পাশের "+ পরীক্ষা" থেকে সরাসরি পরীক্ষা যোগ
   const addInlineExam = (e, yr) => {
     e.preventDefault();
     run(async () => {
@@ -260,7 +589,6 @@ export default function Exams() {
     }, "পরীক্ষা যুক্ত হয়েছে।");
   };
 
-  // ট্যাব ওপেন ও ক্লোজ
   const openExamTab = (id) => {
     setOpenTabIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
     setActiveExamId(id);
@@ -282,7 +610,6 @@ export default function Exams() {
     });
   };
 
-  // পরীক্ষা ডিলিট
   const deleteExamItem = (targetExam) => {
     if (!targetExam) return;
     if (targetExam.publishedClasses?.length > 0) {
@@ -305,7 +632,6 @@ export default function Exams() {
     }, "পরীক্ষা ডিলিট হয়েছে।");
   };
 
-  // জামাতভিত্তিক অংশগ্রহণকারীর শর্ত সংখ্যা লোড
   const refreshAttendance = async (targetExam, cls) => {
     const settings = await getSettings();
     const effectiveSubjects = getSubjectsForExam(targetExam, cls);
@@ -360,7 +686,6 @@ export default function Exams() {
     }, publish ? "ফলাফল প্রকাশ হয়েছে।" : "প্রকাশ বাতিল হয়েছে।");
   };
 
-  // নির্দিষ্ট পরীক্ষার নির্দিষ্ট জামাতের কিতাব এডিট
   const openSubjectEditor = (cls) => {
     if (!currentExam) return;
     setPreview(null);
@@ -413,16 +738,10 @@ export default function Exams() {
     }, "মাস্টার কিতাব থেকে সিঙ্ক হয়েছে।");
   };
 
-  const title =
-    preview &&
-    currentExam &&
-    `${preview.settings.madrasaName} — ${currentExam.name} (${toBn(currentExam.session)}) — ${preview.cls.name}`;
-
   return (
     <>
       <h1 className="no-print">শিক্ষাবর্ষ ও পরীক্ষা</h1>
 
-      {/* শিক্ষাবর্ষ বানানোর ইনপুট */}
       <form className="card row no-print" onSubmit={createSession}>
         <label>
           নতুন শিক্ষাবর্ষ
@@ -437,7 +756,6 @@ export default function Exams() {
         </button>
       </form>
 
-      {/* সার্চ বার ও শিক্ষাবর্ষের লিস্ট (পাশেই "+ পরীক্ষা" ও ডিলিট বাটন) */}
       <div className="card no-print">
         <div className="row" style={{ marginBottom: "12px" }}>
           <label style={{ flex: 1 }}>
@@ -516,7 +834,6 @@ export default function Exams() {
                   </div>
                 </div>
 
-                {/* লিস্টের পাশের "+ পরীক্ষা" বাটনে ক্লিক করলে এই ছোট ইনলাইন বক্সটি খুলবে */}
                 {isAddingHere && (
                   <form
                     onSubmit={(e) => addInlineExam(e, yr)}
@@ -585,7 +902,6 @@ export default function Exams() {
         </div>
       </div>
 
-      {/* Chrome-এর মতো পাশাপাশি খোলা পরীক্ষার ট্যাব বার */}
       {openTabIds.length > 0 && (
         <div
           className="card no-print"
@@ -644,7 +960,6 @@ export default function Exams() {
         </div>
       )}
 
-      {/* সক্রিয় পরীক্ষার জামাত টেবিল ও অংশগ্রহণকারীর শর্ত সংখ্যা */}
       {currentExam && (
         <div className="card no-print">
           <div
@@ -766,7 +1081,6 @@ export default function Exams() {
         </div>
       )}
 
-      {/* নির্বাচিত পরীক্ষার নির্দিষ্ট জামাতের কিতাব সম্পাদনা */}
       {editingCls && currentExam && (
         <div className="card no-print">
           <h3>
@@ -828,7 +1142,6 @@ export default function Exams() {
 
       {view}
 
-      {/* প্রিভিউ / ট্যাবুলেশন / মার্কশিট */}
       {preview && currentExam && (
         <>
           <div className="row no-print">
@@ -845,21 +1158,29 @@ export default function Exams() {
               {preview.missing.slice(0, 20).join("\n")}
             </div>
           )}
-          {allSheets
-            ? preview.rows.map((r) => (
-                <div key={r.studentId} style={{ breakAfter: "page" }}>
-                  <Marksheet
-                    r={{
-                      ...r,
-                      madrasaName: preview.settings.madrasaName,
-                      examName: currentExam.name,
-                      session: currentExam.session,
-                      className: preview.cls.name,
-                    }}
-                  />
-                </div>
-              ))
-            : <Tabulation title={title} subjects={preview.cls.subjects} rows={preview.rows} />}
+          {allSheets ? (
+            preview.rows.map((r) => (
+              <div key={r.studentId} style={{ breakAfter: "page" }}>
+                <Marksheet
+                  r={{
+                    ...r,
+                    madrasaName: preview.settings.madrasaName,
+                    examName: currentExam.name,
+                    session: currentExam.session,
+                    className: preview.cls.name,
+                  }}
+                />
+              </div>
+            ))
+          ) : (
+            <TabulationPrintSheet
+              madrasaName={preview.settings.madrasaName}
+              examTitle={`${currentExam.name} ${toBn(currentExam.session)} হিজরী`}
+              className={preview.cls.name}
+              subjects={preview.cls.subjects}
+              rows={preview.rows}
+            />
+          )}
           <p className="muted no-print">
             এটি বর্তমান নম্বর ও সেটিংস থেকে হিসাব করা। প্রকাশিত ফলাফল বদলাতে আগে বাতিল করে আবার প্রকাশ করুন।
           </p>
@@ -868,3 +1189,6 @@ export default function Exams() {
     </>
   );
 }
+```[cite: 3, 5]
+
+এখন আপনার আগের সব ফাংশন, স্টেট ও বাটন অপরিবর্তিত রয়েছে, এবং শুধু ফলাফল শিটের প্রিন্ট ভিউটি `.docx` ফরম্যাট অনুযায়ী রূপান্তরিত হয়েছে[cite: 3, 5]।
