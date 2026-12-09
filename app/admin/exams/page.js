@@ -271,26 +271,6 @@ function TabulationPrintSheet({
     );
   };
 
-  const renderSummaryRow = () => {
-    const totalMarks = rows.reduce((sum, r) => {
-      if (isAbsentRow(r)) return sum;
-      const t = Number(r.total ?? 0);
-      return sum + (Number.isNaN(t) ? 0 : t);
-    }, 0);
-    const avgOfTotals = rows.length ? (totalMarks / rows.length).toFixed(2) : "0.00";
-
-    return (
-      <tr className="summary-row">
-        <td colSpan={2 + subjectList.length} style={{ textAlign: "right", fontWeight: 700 }}>
-          সামারি (মোট {toBn(rows.length)} জন)
-        </td>
-        <td style={{ fontWeight: 700, textAlign: "center" }}>{formatNum(totalMarks, 0)}</td>
-        <td style={{ fontWeight: 700, textAlign: "center" }}>{toBn(avgOfTotals)}</td>
-        <td colSpan={2} />
-      </tr>
-    );
-  };
-
   let offset = 0;
 
   return (
@@ -344,7 +324,8 @@ function TabulationPrintSheet({
           font-size: 13.5px;
           line-height: 1.4;
           font-weight: 500;
-          justify-self: start;
+          justify-self: end;
+          text-align: left;
         }
 
         .samen-title-block {
@@ -453,15 +434,6 @@ function TabulationPrintSheet({
           font-weight: 700;
         }
 
-        .samen-table tr.summary-row td {
-          border-top: 1.5px solid #000;
-          background: #f8fafc;
-          font-size: 12.5px;
-          padding: 4px 6px;
-          -webkit-print-color-adjust: exact;
-          print-color-adjust: exact;
-        }
-
         .samen-signature-row {
           display: flex;
           justify-content: flex-end;
@@ -533,6 +505,14 @@ function TabulationPrintSheet({
           <div className="samen-page" key={pIdx}>
             {isFirst && (
               <div className="samen-top-banner">
+                <div />
+
+                <div className="samen-title-block">
+                  <div className="samen-title-main">{toBn(examTitle)}</div>
+                  <div className="samen-title-sub">{toBn(madrasaName)}</div>
+                  <div className="samen-title-jamat">{toBn(className)}</div>
+                </div>
+
                 <div className="samen-stats-grid">
                   <div>মোট পরীক্ষার্থী: {toBn(stats.total)}</div>
                   <div>মুমতায: {toBn(stats.mumtaz)}</div>
@@ -548,14 +528,6 @@ function TabulationPrintSheet({
 
                   <div style={{ gridColumn: "1 / -1" }}>পাসের হার: {stats.passRate}</div>
                 </div>
-
-                <div className="samen-title-block">
-                  <div className="samen-title-main">{toBn(examTitle)}</div>
-                  <div className="samen-title-sub">{toBn(madrasaName)}</div>
-                  <div className="samen-title-jamat">{toBn(className)}</div>
-                </div>
-
-                <div />
               </div>
             )}
 
@@ -564,7 +536,6 @@ function TabulationPrintSheet({
               {renderHead()}
               <tbody>
                 {pageRows.map((r, i) => renderRow(r, start + i))}
-                {isLast && renderSummaryRow()}
               </tbody>
             </table>
 
