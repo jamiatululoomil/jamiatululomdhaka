@@ -706,3 +706,34 @@ th { background: var(--mint); font-weight: 600; }
     padding-right: 12px !important;
   }
 }
+
+
+/* Print: Hide sidebar minimize button */
+@media print {
+  .sidebar-collapse-btn {
+    display: none !important;
+  }
+
+  .premium-sidebar {
+    display: none !important;
+  }
+
+  .admin-mobile-toolbar {
+    display: none !important;
+  }
+
+  .sidebar-backdrop {
+    display: none !important;
+  }
+}
+@font-face {
+  font-family: 'Kalpurush';
+  src: url('/fonts/Kalpurush.ttf') format('truetype');
+  font-weight: normal;
+  font-style: normal;
+  font-display: swap;
+}
+
+body {
+  font-family: 'Kalpurush', sans-serif;
+}

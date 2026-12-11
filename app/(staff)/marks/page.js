@@ -23,11 +23,11 @@ function buildPrefilledPrompt({ exam, cls, subject, students }) {
     )}, পূর্ণ নম্বর: ${toBn(subject.full)}) পরীক্ষার খাতা/নম্বর শীটের ছবি দিচ্ছি।`,
     "",
     "গুরুত্বপূর্ণ নির্দেশনা:",
-    "১. সরাসরি .txt ফাইলের কন্টেন্ট তৈরি করার আগে আমাকে একবার নিশ্চিত হয়ে নাও (যতজন ছাত্রের নম্বর পড়া গেছে, অনুপস্থিত থাকলে 'অ', এবং কোনো অস্পষ্টতা আছে কি না তা জানিয়ে কনফার্মেশন চাইবে)।",
-    "২. যেসব ছাত্রের নম্বর পড়া নিয়ে কোনো সন্দেহ, অস্পষ্ট লেখা, কাটাকাটি বা অনিশ্চয়তা আছে, তাদের নাম, রোল ও সম্ভাব্য নম্বর আলাদা একটি 'সন্দেহজনক তালিকা' সেকশনে স্পষ্টভাবে উল্লেখ করবে।",
-    "৩. কনফার্ম হওয়ার পর চূড়ান্ত .txt কন্টেন্টে প্রতিটি লাইন নিচের ফরম্যাটে দেবে:",
+    "১. সরাসরি .txt ফাইলের কন্টেন্ট তৈরি করার আগে আমাকে একবার নিশ্চিত হয়ে নাও (যতজন ছাত্রের নম্বর পড়া গেছে, অনুপস্থিত থাকলে 'অ', এবং কোনো অস্পষ্টতা আছে কি না তা জানিয়ে কনফার্মেশন চাইবে)।",
+    "২. যেসব ছাত্রের নম্বর পড়া নিয়ে কোনো সন্দেহ, অস্পষ্ট লেখা, কাটাকাটি বা অনিশ্চয়তা আছে, তাদের নাম, রোল ও সম্ভাব্য নম্বর আলাদা একটি 'সন্দেহজনক তালিকা' সেকশনে স্পষ্টভাবে উল্লেখ করবে।",
+    "৩. কনফার্ম হওয়ার পর চূড়ান্ত .txt কন্টেন্টে প্রতিটি লাইন নিচের ফরম্যাটে দেবে:",
     "রোল | নাম | নম্বর",
-    "(অনুপস্থিত হলে নম্বর এর জায়গায় 'অ' লিখবে)",
+    "(অনুপস্থিত হলে নম্বর এর জায়গায় 'অ' লিখবে)",
     "",
     "ছাত্রদের তালিকা:",
     studentLines || "কোনো ছাত্র তালিকাভুক্ত নেই।",
@@ -66,7 +66,7 @@ function parseAiTxtOutput(rawText, students, maxScore) {
     }
 
     if (inSuspectBlock) {
-      if (/^#+\s/.test(line) || line.includes("চূড়ান্ত")) {
+      if (/^#+\s/.test(line) || line.includes("চূড়ান্ত")) {
         inSuspectBlock = false;
         dataLines.push(line);
       } else {
@@ -168,17 +168,119 @@ function parseAiTxtOutput(rawText, students, maxScore) {
   };
 }
 
+function parseExcelRollMarks(rawText, students, maxScore) {
+  const text = String(rawText || "").trim();
+  if (!text) {
+    return {
+      scoresMap: {},
+      matchedCount: 0,
+      warnings: [],
+    };
+  }
+
+  const byRoll = new Map();
+  for (const s of students || []) {
+    const rollEn = String(toEn(s.roll ?? "")).trim();
+    if (rollEn) byRoll.set(rollEn, s);
+  }
+
+  const scoresMap = {};
+  const warnings = [];
+  let matchedCount = 0;
+
+  const lines = text.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // সম্ভাব্য হেডার লাইন বাদ দিন
+    const lowerLine = line.toLowerCase();
+    if (
+      (lowerLine.includes("roll") || line.includes("রোল")) &&
+      (lowerLine.includes("mark") ||
+        lowerLine.includes("score") ||
+        line.includes("নম্বর") ||
+        line.includes("মার্ক"))
+    ) {
+      continue;
+    }
+
+    let rollPart = "";
+    let markPart = "";
+
+    // Excel থেকে কপি করলে সাধারণত Tab (\t) দিয়ে কলাম আলাদা থাকে; এছাড়া |, :, ;, , অথবা স্পেস সমর্থন করা হয়েছে
+    if (line.includes("\t")) {
+      const cols = line.split("\t").map((c) => c.trim()).filter(Boolean);
+      rollPart = cols[0] || "";
+      markPart = cols[1] || "";
+    } else if (/[|,:;]/.test(line)) {
+      const cols = line.split(/[|,:;]/).map((c) => c.trim()).filter(Boolean);
+      rollPart = cols[0] || "";
+      markPart = cols[1] || "";
+    } else {
+      const tokens = line.split(/\s+/).filter(Boolean);
+      if (tokens.length >= 2) {
+        rollPart = tokens[0];
+        markPart = tokens.slice(1).join(" ");
+      }
+    }
+
+    const rollEn = String(toEn(rollPart)).replace(/[^0-9]/g, "");
+    if (!rollEn) {
+      warnings.push(`রোল নম্বর বোঝা যায়নি: "${line}"`);
+      continue;
+    }
+
+    const student = byRoll.get(rollEn);
+    if (!student) {
+      warnings.push(`রোল ${toBn(rollEn)}-এর কোনো ছাত্র এই জামাতে পাওয়া যায়নি।`);
+      continue;
+    }
+
+    if (!markPart) {
+      warnings.push(`${student.name} (রোল ${toBn(student.roll)})-এর নম্বর খালি আছে।`);
+      continue;
+    }
+
+    const parsed = parseScore(markPart, maxScore);
+    if (parsed === undefined) {
+      warnings.push(
+        `${student.name} (রোল ${toBn(student.roll)})-এর নম্বর "${markPart}" সঠিক নয়।`
+      );
+      continue;
+    }
+
+    if (parsed !== null) {
+      scoresMap[student.studentId] = parsed === ABSENT ? "অ" : String(parsed);
+      matchedCount += 1;
+    }
+  }
+
+  return {
+    scoresMap,
+    matchedCount,
+    warnings,
+  };
+}
+
 function Entry({ exam, cls, subject, students, onSaved }) {
   const [inputs, setInputs] = useState({});
   const [previous, setPrevious] = useState({});
   const [dirty, setDirty] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
+  // AI .txt states
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [aiTxtInput, setAiTxtInput] = useState("");
   const [suspectNote, setSuspectNote] = useState("");
   const [parseWarnings, setParseWarnings] = useState([]);
   const [autoFillInfo, setAutoFillInfo] = useState("");
+
+  // Excel Roll + Mark paste states
+  const [excelInput, setExcelInput] = useState("");
+  const [excelWarnings, setExcelWarnings] = useState([]);
+  const [excelInfo, setExcelInfo] = useState("");
 
   const { busy, run, view } = useAction();
   const locked = exam.lockedClasses?.includes(cls.id);
@@ -191,6 +293,9 @@ function Entry({ exam, cls, subject, students, onSaved }) {
     setSuspectNote("");
     setParseWarnings([]);
     setAutoFillInfo("");
+    setExcelInput("");
+    setExcelWarnings([]);
+    setExcelInfo("");
 
     run(async () => {
       const snap = await getDoc(doc(db, "marks", marksId(exam.id, cls.id, subject.id)));
@@ -243,6 +348,22 @@ function Entry({ exam, cls, subject, students, onSaved }) {
     }
   };
 
+  const applyExcelToInputs = (rawText = excelInput) => {
+    if (locked) return;
+    const { scoresMap, matchedCount, warnings } = parseExcelRollMarks(
+      rawText,
+      students,
+      subject.full
+    );
+
+    setInputs((prev) => ({ ...prev, ...scoresMap }));
+    setExcelWarnings(warnings);
+    setExcelInfo(`Excel থেকে ${toBn(matchedCount)} জন ছাত্রের নম্বর বসানো হয়েছে।`);
+    if (matchedCount > 0) {
+      setDirty(true);
+    }
+  };
+
   const save = () =>
     run(async () => {
       const scores = {};
@@ -274,6 +395,92 @@ function Entry({ exam, cls, subject, students, onSaved }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+      {/* Excel Roll + Mark Paste Card */}
+      <div className="card" style={{ border: "1px solid #cbd5e1" }}>
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: "8px",
+            marginBottom: "8px",
+          }}
+        >
+          <h3 style={{ margin: 0, fontSize: "1rem" }}>
+            Excel থেকে রোল ও নম্বর পেস্ট করুন ({cls.name} — {subject.name})
+          </h3>
+          <span className="muted" style={{ fontSize: "0.82rem" }}>
+            প্রতি লাইনে: রোল ও নম্বর (যেমন: ১০১ ৮৫ বা 101	85 বা ১০১ অ)
+          </span>
+        </div>
+
+        <textarea
+          rows={5}
+          disabled={locked}
+          value={excelInput}
+          onChange={(e) => {
+            const val = e.target.value;
+            setExcelInput(val);
+            if (val.trim()) {
+              applyExcelToInputs(val);
+            } else {
+              setExcelWarnings([]);
+              setExcelInfo("");
+            }
+          }}
+          placeholder={`Excel ফাইল থেকে রোল ও নম্বরের কলাম কপি করে এখানে পেস্ট করুন...\nউদাহরণ:\n১\t৭৮\n২\t৮৪\n৩\tঅ`}
+          style={{
+            width: "100%",
+            padding: "8px",
+            borderRadius: "6px",
+            border: "1px solid #cbd5e1",
+            fontSize: "0.9rem",
+            marginBottom: "8px",
+          }}
+        />
+
+        <div className="row" style={{ gap: "8px" }}>
+          <button
+            type="button"
+            disabled={locked || !excelInput.trim()}
+            onClick={() => applyExcelToInputs(excelInput)}
+          >
+            Excel নম্বর বসান
+          </button>
+          {excelInput && (
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                setExcelInput("");
+                setExcelWarnings([]);
+                setExcelInfo("");
+              }}
+            >
+              মুছে ফেলুন
+            </button>
+          )}
+        </div>
+
+        {excelInfo && (
+          <p className="msg" style={{ marginTop: "10px", marginBottom: 0 }}>
+            {excelInfo}
+          </p>
+        )}
+
+        {excelWarnings.length > 0 && (
+          <div
+            className="msg error"
+            style={{ marginTop: "10px", marginBottom: 0, whiteSpace: "pre-line" }}
+          >
+            <strong>Excel পেস্ট সতর্কতা:</strong>
+            {"\n"}
+            {excelWarnings.join("\n")}
+          </div>
+        )}
+      </div>
+
       {/* AI .txt Paste & Prompt Copy Card */}
       <div className="card" style={{ border: "1px solid #cbd5e1" }}>
         <div
@@ -309,7 +516,7 @@ function Entry({ exam, cls, subject, students, onSaved }) {
               setAutoFillInfo("");
             }
           }}
-          placeholder="প্রথমে 'Prompt কপি করুন' বাটনে চাপ দিয়ে AI-কে দিন, এরপর AI থেকে পাওয়া .txt লেখা এখানে পেস্ট করুন..."
+          placeholder="প্রথমে 'Prompt কপি করুন' বাটনে চাপ দিয়ে AI-কে দিন, এরপর AI থেকে পাওয়া .txt লেখা এখানে পেস্ট করুন..."
           style={{
             width: "100%",
             padding: "8px",

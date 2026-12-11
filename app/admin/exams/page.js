@@ -2,8 +2,9 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   addDoc,
+  arrayRemove,
+  arrayUnion,
   collection,
-  deleteDoc,
   doc,
   getDocs,
   orderBy,
@@ -71,11 +72,18 @@ function getSubjectsForExam(exam, cls) {
   return allowedMaster;
 }
 
+// নির্দিষ্ট পরীক্ষার জন্য সক্রিয় (বাদ না দেওয়া) জামাতগুলো রিটার্ন করবে
+function getActiveClassesForExam(exam, classes) {
+  const excluded = new Set(exam?.excludedClasses || []);
+  return (classes || []).filter((c) => !excluded.has(c.id));
+}
+
 function isAbsentScore(v) {
   return v === ABSENT || v === "A" || v === "অ";
 }
 
 function isAbsentRow(r) {
+  if (r?.isAbsent) return true;
   const lines = Array.isArray(r.lines) ? r.lines : [];
   return lines.length > 0 && lines.every((l) => isAbsentScore(l.score));
 }
@@ -167,7 +175,9 @@ function buildSummary(rows = []) {
     const rawDiv = String(r.division || r.grade || r.statusText || "").trim();
     const norm = rawDiv.toLowerCase();
 
-    if (norm.includes("মুমতায") || norm.includes("মুমতাজ") || norm.includes("mumtaz")) {
+    if (r.isHeld || norm.includes("স্থগিত") || norm.includes("held")) {
+      stats.held += 1;
+    } else if (norm.includes("মুমতায") || norm.includes("মুমতাজ") || norm.includes("mumtaz")) {
       stats.mumtaz += 1;
     } else if (
       norm.includes("জিদ্দান") ||
@@ -192,8 +202,6 @@ function buildSummary(rows = []) {
       stats.third += 1;
     } else if (norm.includes("ফেল") || norm.includes("fail") || norm.includes("রাসিব")) {
       stats.fail += 1;
-    } else if (norm.includes("স্থগিত") || norm.includes("held")) {
-      stats.held += 1;
     }
   }
 
@@ -267,22 +275,47 @@ function TabulationPrintSheet({
 
   const renderRow = (r, globalIndex) => {
     const absent = isAbsentRow(r);
+    const held = Boolean(r.isHeld) || String(r.division || "").includes("স্থগিত");
     const serial = r.serial ?? r.roll ?? globalIndex + 1;
     const lines = Array.isArray(r.lines) ? r.lines : [];
 
     const pos = Number(r.position || r.rank || 0);
-    const hl = !absent && pos >= 1 && pos <= 3 ? "hl" : "";
+    const hl = !absent && !held && pos >= 1 && pos <= 3 ? "hl" : "";
 
     const marks = subjectList.map((subj, sIdx) => {
-      if (absent) return "";
+      if (absent) return { text: "", isFail: false };
       const matched =
         lines.find((l) => l.subjectId === subj.id) ||
         lines.find((l) => l.name === subj.name) ||
         lines[sIdx];
 
-      const val = matched?.score ?? r.scores?.[subj.id] ?? r.scores?.[subj.name] ?? "";
-      if (isAbsentScore(val)) return "অ";
-      return formatNum(val, 0);
+      const rawVal =
+        matched?.score ?? r.scores?.[subj.id] ?? r.scores?.[subj.name] ?? "";
+
+      if (isAbsentScore(rawVal)) return { text: "অ", isFail: false };
+      if (rawVal === null || rawVal === undefined || rawVal === "") {
+        return { text: "", isFail: false };
+      }
+
+      const subFull = Number(matched?.rawFull ?? subj.full ?? 100);
+      const subPass = Number(matched?.rawPass ?? subj.pass ?? 35);
+      const numVal = Number(rawVal);
+
+      const displayScore =
+        matched?.rawFull !== undefined
+          ? numVal
+          : subFull === 50
+          ? numVal * 2
+          : numVal;
+
+      const isFail =
+        typeof matched?.failed === "boolean"
+          ? matched.failed
+          : subFull === 50 && matched?.rawFull !== undefined
+          ? numVal < subPass * 2
+          : numVal < subPass;
+
+      return { text: formatNum(displayScore, 0), isFail };
     });
 
     const totalVal =
@@ -295,7 +328,10 @@ function TabulationPrintSheet({
       ? formatNum(r.avg, 2)
       : "";
     const divVal = absent ? "অনু." : r.division || r.grade || "";
-    const posVal = absent ? "" : r.position || r.rank || "";
+    const posVal =
+      absent || held || r.rankEligible === false
+        ? ""
+        : r.position || r.rank || "";
 
     return (
       <tr key={r.studentId || r.id || globalIndex} className="data-row">
@@ -303,7 +339,11 @@ function TabulationPrintSheet({
         <td className={`col-name ${hl}`}>{r.name || ""}</td>
         {marks.map((m, mIdx) => (
           <td key={mIdx} className="col-mark">
-            {m}
+            {m.text ? (
+              <span className={m.isFail ? "fail-underline" : ""}>{m.text}</span>
+            ) : (
+              ""
+            )}
           </td>
         ))}
         <td className={`col-total ${hl}`}>{totalVal}</td>
@@ -468,6 +508,14 @@ function TabulationPrintSheet({
         .samen-table td.col-div,
         .samen-table td.col-pos {
           text-align: center;
+        }
+
+        .fail-underline {
+          display: inline-block;
+          border-bottom: 1.6px solid #000000;
+          padding: 0 2px;
+          line-height: 1.1;
+          font-weight: 700;
         }
 
         .samen-table td.hl {
@@ -645,9 +693,10 @@ function GlanceReport({
   buildSummary,
   getSubjectsForExam,
 }) {
-  const [mode, setMode] = useState("year"); // "year" | "exam"
+  const [mode, setMode] = useState("exam");
   const [year, setYear] = useState("");
   const [examId, setExamId] = useState("");
+  const [classFilter, setClassFilter] = useState("all");
   const [report, setReport] = useState(null);
   const { busy, run, view } = useAction();
 
@@ -668,17 +717,44 @@ function GlanceReport({
       if (!targets.length) throw new Error("কোনো পরীক্ষা পাওয়া যায়নি।");
 
       const settings = await getSettings();
+      const warnings = [];
 
       const sections = await Promise.all(
         targets.map(async (ex) => {
+          const activeClasses = getActiveClassesForExam(ex, classes).filter((c) =>
+            classFilter === "all" ? true : c.id === classFilter
+          );
+
           const results = await Promise.all(
-            classes.map(async (cls) => {
+            activeClasses.map(async (cls) => {
+              const examSubjects = getSubjectsForExam(ex, cls);
+              if (!examSubjects.length) {
+                return null;
+              }
+
               const data = await loadClassResults(
                 ex,
-                { ...cls, subjects: getSubjectsForExam(ex, cls) },
+                { ...cls, subjects: examSubjects },
                 settings
               );
+
+              if (data?.noStudents || data?.excluded) {
+                return null;
+              }
+
               const rows = data?.rows || [];
+              if (!rows.length) return null;
+
+              if (Array.isArray(data?.missingBySubject)) {
+                for (const m of data.missingBySubject) {
+                  warnings.push(
+                    `${ex.name} — ${cls.name} জামাতের "${m.subjectName}" কিতাবের ${toBn(
+                      m.count
+                    )} জন ছাত্রের নম্বর দেওয়া বাকি আছে।`
+                  );
+                }
+              }
+
               return {
                 id: cls.id,
                 name: cls.name,
@@ -694,7 +770,7 @@ function GlanceReport({
             })
           );
 
-          const filled = results.filter((r) => r.rows.length > 0);
+          const filled = results.filter(Boolean);
           return {
             id: ex.id,
             name: ex.name,
@@ -706,14 +782,21 @@ function GlanceReport({
         })
       );
 
+      const selectedClassObj = classes.find((c) => c.id === classFilter);
+      const classSuffix =
+        classFilter !== "all" && selectedClassObj
+          ? ` (${selectedClassObj.name})`
+          : "";
+
       setReport({
         mode,
         madrasaName: settings.madrasaName,
         title:
           mode === "year"
-            ? `শিক্ষাবর্ষ ${toBn(selectedYear)} হিজরী — এক নজরে ফলাফল`
-            : `${targets[0].name} ${toBn(targets[0].session)} হিজরী — এক নজরে ফলাফল`,
-        sections,
+            ? `শিক্ষাবর্ষ ${toBn(selectedYear)} হিজরী — এক নজরে ফলাফল${classSuffix}`
+            : `${targets[0].name} ${toBn(targets[0].session)} হিজরী — এক নজরে ফলাফল${classSuffix}`,
+        sections: sections.filter((s) => s.classes.length > 0),
+        warnings,
       });
     });
   };
@@ -786,8 +869,8 @@ function GlanceReport({
                 setReport(null);
               }}
             >
-              <option value="year">একটি শিক্ষাবর্ষ</option>
               <option value="exam">একটি পরীক্ষা</option>
+              <option value="year">একটি শিক্ষাবর্ষ</option>
             </select>
           </label>
 
@@ -829,10 +912,29 @@ function GlanceReport({
             </label>
           )}
 
+          <label>
+            জামাত
+            <select
+              value={classFilter}
+              disabled={busy}
+              onChange={(e) => {
+                setClassFilter(e.target.value);
+                setReport(null);
+              }}
+            >
+              <option value="all">সক্রিয় সব জামাত</option>
+              {classes.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
           <button type="button" disabled={busy} onClick={load}>
             {busy ? "লোড হচ্ছে..." : "দেখুন"}
           </button>
-          {report && (
+          {report && report.sections.length > 0 && (
             <button type="button" className="secondary" onClick={() => window.print()}>
               প্রিন্ট / PDF
             </button>
@@ -842,6 +944,28 @@ function GlanceReport({
 
       {view}
 
+      {report && report.warnings?.length > 0 && (
+        <div
+          className="no-print"
+          style={{
+            backgroundColor: "#fffbeb",
+            border: "1px solid #f59e0b",
+            color: "#92400e",
+            padding: "10px 14px",
+            borderRadius: "8px",
+            marginBottom: "12px",
+            fontSize: "14px",
+          }}
+        >
+          <strong>সতর্কবার্তা (নম্বর এন্ট্রি বাকি):</strong>
+          <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
+            {report.warnings.map((w, idx) => (
+              <li key={idx}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {report && (
         <div className="glance-sheet">
           <div className="glance-title">
@@ -849,72 +973,76 @@ function GlanceReport({
             <div>{report.title}</div>
           </div>
 
-          {report.mode === "year" && (
+          {report.sections.length === 0 ? (
+            <p style={{ textAlign: "center" }}>প্রদর্শনের মতো প্রস্তুতকৃত ফলাফল পাওয়া যায়নি।</p>
+          ) : (
             <>
-              <h3>পরীক্ষাভিত্তিক সারাংশ</h3>
-              <div className="scroll glance-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>পরীক্ষা</th>
-                      <StatHeads />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {report.sections.map((sec) => (
-                      <tr key={sec.id}>
-                        <td>{sec.name}</td>
-                        <StatCells stats={sec.stats} />
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              {report.mode === "year" && report.sections.length > 1 && (
+                <>
+                  <h3>পরীক্ষাভিত্তিক সারাংশ</h3>
+                  <div className="scroll glance-scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>পরীক্ষা</th>
+                          <StatHeads />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {report.sections.map((sec) => (
+                          <tr key={sec.id}>
+                            <td>{sec.name}</td>
+                            <StatCells stats={sec.stats} />
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+
+              {report.sections.map((sec) => (
+                <div key={sec.id}>
+                  <h3>
+                    {sec.name} — জামাতভিত্তিক
+                    {sec.missing > 0 && ` (অসম্পূর্ণ: ${toBn(sec.missing)}টি নম্বর বাকি)`}
+                  </h3>
+                  <div className="scroll glance-scroll">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>জামাত</th>
+                          <StatHeads />
+                          <th>নম্বর বাকি</th>
+                          <th>অবস্থা</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {sec.classes.map((c) => (
+                          <tr key={c.id}>
+                            <td>{c.name}</td>
+                            <StatCells stats={c.stats} />
+                            <td>{toBn(c.missing)}</td>
+                            <td>{c.status}</td>
+                          </tr>
+                        ))}
+                        {sec.classes.length > 1 && (
+                          <tr className="total-row">
+                            <td>সর্বমোট</td>
+                            <StatCells stats={sec.stats} />
+                            <td>{toBn(sec.missing)}</td>
+                            <td />
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
+
+              <div className="glance-sign">নাজেমে ইমতিহানের স্বাক্ষর</div>
             </>
           )}
-
-          {report.sections.map((sec) => (
-            <div key={sec.id}>
-              <h3>
-                {sec.name} — জামাতভিত্তিক
-                {sec.missing > 0 && ` (অসম্পূর্ণ: ${toBn(sec.missing)}টি নম্বর বাকি)`}
-              </h3>
-              {sec.classes.length === 0 ? (
-                <p>কোনো পরীক্ষার্থী নেই।</p>
-              ) : (
-                <div className="scroll glance-scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>জামাত</th>
-                        <StatHeads />
-                        <th>নম্বর বাকি</th>
-                        <th>অবস্থা</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sec.classes.map((c) => (
-                        <tr key={c.id}>
-                          <td>{c.name}</td>
-                          <StatCells stats={c.stats} />
-                          <td>{toBn(c.missing)}</td>
-                          <td>{c.status}</td>
-                        </tr>
-                      ))}
-                      <tr className="total-row">
-                        <td>সর্বমোট</td>
-                        <StatCells stats={sec.stats} />
-                        <td>{toBn(sec.missing)}</td>
-                        <td />
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          ))}
-
-          <div className="glance-sign">নাজেমে ইমতিহানের স্বাক্ষর</div>
         </div>
       )}
     </>
@@ -941,7 +1069,7 @@ export default function Exams() {
 
   // তুলনা (Comparison) পেজ/প্যানেল স্টেট
   const [showCompare, setShowCompare] = useState(false);
-  const [compareMode, setCompareMode] = useState("exam"); // "exam" | "session"
+  const [compareMode, setCompareMode] = useState("exam");
   const [compareClassId, setCompareClassId] = useState("all");
   const [selectedExamIds, setSelectedExamIds] = useState([]);
   const [selectedSessions, setSelectedSessions] = useState([]);
@@ -1015,7 +1143,6 @@ export default function Exams() {
     });
   }, [sessionDocs, exams, searchQuery]);
 
-  // নির্দিষ্ট শিক্ষাবর্ষের ৩টি ফিক্সড পরীক্ষা সাজিয়ে রিটার্ন করবে
   const getExamsForYear = (yr) => {
     const q = toEn(searchQuery).trim().toLowerCase();
     const list = exams.filter((ex) => ex.session === yr);
@@ -1034,7 +1161,6 @@ export default function Exams() {
     return sorted.filter((ex) => (ex.name || "").toLowerCase().includes(q));
   };
 
-  // কোনো শিক্ষাবর্ষে ৩টি পরীক্ষা না থাকলে এক ক্লিকে তৈরি করা
   const ensureThreeFixedExams = (yr) => {
     run(async () => {
       const existing = exams.filter((ex) => ex.session === yr);
@@ -1059,6 +1185,7 @@ export default function Exams() {
           session: yr,
           lockedClasses: [],
           publishedClasses: [],
+          excludedClasses: [],
           examSubjects,
         });
       }
@@ -1091,7 +1218,40 @@ export default function Exams() {
     });
   };
 
-  // পরীক্ষা ডিলিটের পরিবর্তে পরীক্ষার সব ডেটা ও নম্বর রিসেট
+  const toggleExcludeClass = (cls) => {
+    if (!currentExam) return;
+    const isExcluded = currentExam.excludedClasses?.includes(cls.id);
+    const isPublished = currentExam.publishedClasses?.includes(cls.id);
+
+    if (!isExcluded && isPublished) {
+      alert("প্রকাশিত ফলাফলযুক্ত জামাত বাদ দেওয়ার আগে প্রকাশ বাতিল করুন।");
+      return;
+    }
+
+    const msg = isExcluded
+      ? `"${cls.name}" জামাতটি পুনরায় "${currentExam.name}" পরীক্ষায় যুক্ত করবেন?`
+      : `"${cls.name}" জামাতটি "${currentExam.name}" পরীক্ষা থেকে বাদ রাখবেন?`;
+
+    if (!confirm(msg)) return;
+
+    run(
+      async () => {
+        await updateDoc(doc(db, "exams", currentExam.id), {
+          excludedClasses: isExcluded
+            ? arrayRemove(cls.id)
+            : arrayUnion(cls.id),
+        });
+        if (preview?.cls?.id === cls.id) {
+          setPreview(null);
+        }
+        await loadAll();
+      },
+      isExcluded
+        ? `${cls.name} জামাতটি পরীক্ষায় যুক্ত করা হয়েছে।`
+        : `${cls.name} জামাতটি এই পরীক্ষা থেকে বাদ দেওয়া হয়েছে।`
+    );
+  };
+
   const resetExamData = (targetExam) => {
     if (!targetExam) return;
     if (targetExam.publishedClasses?.length > 0) {
@@ -1133,6 +1293,7 @@ export default function Exams() {
       await updateDoc(doc(db, "exams", targetExam.id), {
         lockedClasses: [],
         publishedClasses: [],
+        excludedClasses: [],
         examSubjects: resetSubjects,
       });
 
@@ -1174,6 +1335,9 @@ export default function Exams() {
       setPreview(null);
       setEditingCls(null);
       const { settings, clsWithSubjects, data } = await refreshAttendance(currentExam, cls);
+      if (data?.noStudents) {
+        throw new Error("এই শিক্ষাবর্ষে এই জামাতে কোনো ছাত্র নেই।");
+      }
       setAllSheets(false);
       setPreview({ cls: clsWithSubjects, settings, ...data });
     });
@@ -1259,14 +1423,9 @@ export default function Exams() {
     }, "মাস্টার কিতাব থেকে সিঙ্ক হয়েছে।");
   };
 
-  // তুলনা (Comparison) হিসাব করার ফাংশন
   const runComparison = () => {
     run(async () => {
       const settings = await getSettings();
-      const targetClasses =
-        compareClassId === "all"
-          ? classes
-          : classes.filter((c) => c.id === compareClassId);
 
       if (compareMode === "exam") {
         if (selectedExamIds.length < 2) {
@@ -1278,9 +1437,17 @@ export default function Exams() {
           const ex = exams.find((x) => x.id === exId);
           if (!ex) continue;
 
+          const activeClasses = getActiveClassesForExam(ex, classes);
+          const targetClasses =
+            compareClassId === "all"
+              ? activeClasses
+              : activeClasses.filter((c) => c.id === compareClassId);
+
           let allRows = [];
           for (const cls of targetClasses) {
-            const clsWithSubjects = { ...cls, subjects: getSubjectsForExam(ex, cls) };
+            const subjs = getSubjectsForExam(ex, cls);
+            if (!subjs.length) continue;
+            const clsWithSubjects = { ...cls, subjects: subjs };
             const data = await loadClassResults(ex, clsWithSubjects, settings);
             if (Array.isArray(data?.rows)) {
               allRows = allRows.concat(data.rows);
@@ -1290,7 +1457,9 @@ export default function Exams() {
           results.push({
             id: ex.id,
             title: `${ex.name} (${toBn(ex.session)})`,
-            subtitle: `${toBn(ex.publishedClasses?.length || 0)}/${toBn(classes.length)} জামাত প্রকাশিত`,
+            subtitle: `${toBn(ex.publishedClasses?.length || 0)}/${toBn(
+              activeClasses.length
+            )} জামাত প্রকাশিত`,
             stats: buildSummary(allRows),
           });
         }
@@ -1306,8 +1475,16 @@ export default function Exams() {
           let allRows = [];
 
           for (const ex of yrExams) {
+            const activeClasses = getActiveClassesForExam(ex, classes);
+            const targetClasses =
+              compareClassId === "all"
+                ? activeClasses
+                : activeClasses.filter((c) => c.id === compareClassId);
+
             for (const cls of targetClasses) {
-              const clsWithSubjects = { ...cls, subjects: getSubjectsForExam(ex, cls) };
+              const subjs = getSubjectsForExam(ex, cls);
+              if (!subjs.length) continue;
+              const clsWithSubjects = { ...cls, subjects: subjs };
               const data = await loadClassResults(ex, clsWithSubjects, settings);
               if (Array.isArray(data?.rows)) {
                 allRows = allRows.concat(data.rows);
@@ -1353,256 +1530,370 @@ export default function Exams() {
         }}
       >
         <h1 style={{ margin: 0 }}>শিক্ষাবর্ষ ও পরীক্ষা</h1>
-        <button
-          type="button"
-          className={showGlance ? "" : "secondary"}
-          onClick={() => {
-            setShowGlance((prev) => !prev);
-            setShowCompare(false);
-            setPreview(null);
-            setEditingCls(null);
-          }}
-        >
-          {showGlance ? "পরীক্ষা তালিকায় ফিরুন" : "এক নজরে ফলাফল / প্রিন্ট"}
-        </button>
-        <button
-          type="button"
-          className={showCompare ? "" : "secondary"}
-          onClick={() => {
-            setShowCompare((prev) => !prev);
-            setShowGlance(false);
-            setPreview(null);
-            setEditingCls(null);
-          }}
-        >
-          {showCompare ? "পরীক্ষা তালিকায় ফিরুন" : "তুলনা (পরীক্ষা ও শিক্ষাবর্ষ)"}
-        </button>
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className={showGlance ? "" : "secondary"}
+            onClick={() => {
+              setShowGlance((prev) => !prev);
+              setShowCompare(false);
+              setPreview(null);
+              setEditingCls(null);
+            }}
+          >
+            {showGlance ? "পরীক্ষা তালিকায় ফিরুন" : "এক নজরে ফলাফল / প্রিন্ট"}
+          </button>
+          <button
+            type="button"
+            className={showCompare ? "" : "secondary"}
+            onClick={() => {
+              setShowCompare((prev) => !prev);
+              setShowGlance(false);
+              setPreview(null);
+              setEditingCls(null);
+            }}
+          >
+            {showCompare ? "পরীক্ষা তালিকায় ফিরুন" : "তুলনা (পরীক্ষা ও শিক্ষাবর্ষ)"}
+          </button>
+        </div>
       </div>
 
       {/* তুলনা প্যানেল (পরীক্ষা বনাম পরীক্ষা এবং শিক্ষাবর্ষ বনাম শিক্ষাবর্ষ) */}
       {showCompare && (
-        <div className="card no-print" style={{ border: "2px solid #0f766e" }}>
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "10px",
-              marginBottom: "14px",
-            }}
-          >
-            <h2 style={{ margin: 0 }}>ফলাফল তুলনা কেন্দ্র</h2>
+        <>
+          <style>{`
+            .compare-sheet {
+              font-family: "Kalpurush", "Hind Siliguri", "Noto Serif Bengali", serif;
+              background: #ffffff;
+              color: #000000;
+              padding: 12px;
+              margin-top: 14px;
+              border: 1px solid #cbd5e1;
+              border-radius: 8px;
+            }
+            .compare-sheet .compare-title {
+              text-align: center;
+              font-size: 20px;
+              font-weight: 700;
+              margin-bottom: 4px;
+              color: #000000;
+            }
+            .compare-sheet .compare-sub {
+              text-align: center;
+              font-size: 14px;
+              margin-bottom: 12px;
+              color: #000000;
+            }
+            .compare-sheet table {
+              width: 100%;
+              border-collapse: collapse;
+            }
+            .compare-sheet th,
+            .compare-sheet td {
+              border: 1px solid #000000;
+              padding: 5px 6px;
+              font-size: 13px;
+              text-align: center;
+              color: #000000;
+            }
+            .compare-sheet tr {
+              break-inside: avoid;
+              page-break-inside: avoid;
+            }
+            .compare-sheet .highlight-row td {
+              font-weight: 700;
+              background: #e2e8f0;
+              -webkit-print-color-adjust: exact;
+              print-color-adjust: exact;
+            }
+            .compare-sign {
+              margin-top: 36px;
+              text-align: right;
+              font-size: 13px;
+              color: #000000;
+              break-inside: avoid;
+              page-break-inside: avoid;
+            }
+            @media print {
+              @page {
+                size: A4 landscape;
+                margin: 8mm 10mm;
+              }
+              .no-print {
+                display: none !important;
+              }
+              html,
+              body {
+                width: 100%;
+                height: auto;
+                margin: 0 !important;
+                padding: 0 !important;
+                background: #ffffff !important;
+                color: #000000 !important;
+                -webkit-print-color-adjust: exact;
+                print-color-adjust: exact;
+              }
+              .compare-sheet {
+                border: none !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                background: #ffffff !important;
+                color: #000000 !important;
+              }
+              .compare-scroll {
+                overflow: visible !important;
+              }
+            }
+          `}</style>
+
+          <div className="card no-print" style={{ border: "2px solid #0f766e" }}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "10px",
+                marginBottom: "14px",
+              }}
+            >
+              <h2 style={{ margin: 0 }}>ফলাফল তুলনা কেন্দ্র</h2>
+              <div className="row" style={{ gap: "8px" }}>
+                <button
+                  type="button"
+                  className={compareMode === "exam" ? "" : "secondary"}
+                  onClick={() => {
+                    setCompareMode("exam");
+                    setCompareResults([]);
+                  }}
+                >
+                  পরীক্ষার তুলনা (১ম / ২য় / বার্ষিক)
+                </button>
+                <button
+                  type="button"
+                  className={compareMode === "session" ? "" : "secondary"}
+                  onClick={() => {
+                    setCompareMode("session");
+                    setCompareResults([]);
+                  }}
+                >
+                  শিক্ষাবর্ষের তুলনা (এক বর্ষ বনাম আরেক বর্ষ)
+                </button>
+              </div>
+            </div>
+
+            <div className="row" style={{ marginBottom: "12px" }}>
+              <label>
+                জামাত নির্বাচন করুন
+                <select
+                  value={compareClassId}
+                  onChange={(e) => {
+                    setCompareClassId(e.target.value);
+                    setCompareResults([]);
+                  }}
+                >
+                  <option value="all">সব জামাত (সমন্বিত)</option>
+                  {classes.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {compareMode === "exam" ? (
+              <div style={{ marginBottom: "12px" }}>
+                <div style={{ fontWeight: 600, marginBottom: "6px" }}>
+                  যে পরীক্ষাগুলোর মধ্যে তুলনা করতে চান সেগুলো টিক দিন (কমপক্ষে ২টি):
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+                  {exams.map((ex) => {
+                    const checked = selectedExamIds.includes(ex.id);
+                    return (
+                      <label
+                        key={ex.id}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "6px",
+                          padding: "6px 10px",
+                          border: checked ? "1.5px solid #0f766e" : "1px solid #cbd5e1",
+                          borderRadius: "6px",
+                          backgroundColor: checked ? "#f0fdfa" : "#fff",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleExamSelection(ex.id)}
+                        />
+                        <span>
+                          {ex.name} ({toBn(ex.session)})
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div style={{ marginBottom: "12px" }}>
+                <div style={{ fontWeight: 600, marginBottom: "6px" }}>
+                  যে শিক্ষাবর্ষগুলোর মধ্যে তুলনা করতে চান সেগুলো টিক দিন (কমপক্ষে ২টি):
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+                  {sessionDocs.map((s) => {
+                    const checked = selectedSessions.includes(s.name);
+                    return (
+                      <label
+                        key={s.id}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "6px",
+                          padding: "6px 10px",
+                          border: checked ? "1.5px solid #0f766e" : "1px solid #cbd5e1",
+                          borderRadius: "6px",
+                          backgroundColor: checked ? "#f0fdfa" : "#fff",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleSessionSelection(s.name)}
+                        />
+                        <span>শিক্ষাবর্ষ: {toBn(s.name)}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="row" style={{ gap: "8px" }}>
-              <button
-                type="button"
-                className={compareMode === "exam" ? "" : "secondary"}
-                onClick={() => {
-                  setCompareMode("exam");
-                  setCompareResults([]);
-                }}
-              >
-                পরীক্ষার তুলনা (১ম / ২য় / বার্ষিক)
+              <button type="button" disabled={busy} onClick={runComparison}>
+                {busy ? "হিসাব হচ্ছে..." : "তুলনা দেখুন"}
               </button>
-              <button
-                type="button"
-                className={compareMode === "session" ? "" : "secondary"}
-                onClick={() => {
-                  setCompareMode("session");
-                  setCompareResults([]);
-                }}
-              >
-                শিক্ষাবর্ষের তুলনা (এক বর্ষ বনাম আরেক বর্ষ)
-              </button>
+              {compareResults.length > 0 && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => window.print()}
+                >
+                  প্রিন্ট / PDF
+                </button>
+              )}
             </div>
           </div>
-
-          <div className="row" style={{ marginBottom: "12px" }}>
-            <label>
-              জামাত নির্বাচন করুন
-              <select
-                value={compareClassId}
-                onChange={(e) => setCompareClassId(e.target.value)}
-              >
-                <option value="all">সব জামাত (সমন্বিত)</option>
-                {classes.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-
-          {compareMode === "exam" ? (
-            <div style={{ marginBottom: "12px" }}>
-              <div style={{ fontWeight: 600, marginBottom: "6px" }}>
-                যে পরীক্ষাগুলোর মধ্যে তুলনা করতে চান সেগুলো টিক দিন (কমপক্ষে ২টি):
-              </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                {exams.map((ex) => {
-                  const checked = selectedExamIds.includes(ex.id);
-                  return (
-                    <label
-                      key={ex.id}
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "6px",
-                        padding: "6px 10px",
-                        border: checked ? "1.5px solid #0f766e" : "1px solid #cbd5e1",
-                        borderRadius: "6px",
-                        backgroundColor: checked ? "#f0fdfa" : "#fff",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleExamSelection(ex.id)}
-                      />
-                      <span>
-                        {ex.name} ({toBn(ex.session)})
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-          ) : (
-            <div style={{ marginBottom: "12px" }}>
-              <div style={{ fontWeight: 600, marginBottom: "6px" }}>
-                যে শিক্ষাবর্ষগুলোর মধ্যে তুলনা করতে চান সেগুলো টিক দিন (কমপক্ষে ২টি):
-              </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                {sessionDocs.map((s) => {
-                  const checked = selectedSessions.includes(s.name);
-                  return (
-                    <label
-                      key={s.id}
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "6px",
-                        padding: "6px 10px",
-                        border: checked ? "1.5px solid #0f766e" : "1px solid #cbd5e1",
-                        borderRadius: "6px",
-                        backgroundColor: checked ? "#f0fdfa" : "#fff",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleSessionSelection(s.name)}
-                      />
-                      <span>শিক্ষাবর্ষ: {toBn(s.name)}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          <button type="button" disabled={busy} onClick={runComparison}>
-            তুলনা দেখুন
-          </button>
 
           {compareResults.length > 0 && (
-            <div className="scroll" style={{ marginTop: "16px" }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>বিবরণ</th>
-                    {compareResults.map((item) => (
-                      <th key={item.id}>
-                        <div>{item.title}</div>
-                        <small className="muted" style={{ fontWeight: 400 }}>
-                          {item.subtitle}
-                        </small>
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td>
-                      <strong>মোট পরীক্ষার্থী</strong>
-                    </td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>{toBn(item.stats.total)} জন</td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td>অংশগ্রহণকারী</td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>{toBn(item.stats.attended)} জন</td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td>মুমতায</td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>{toBn(item.stats.mumtaz)} জন</td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td>১ম বিভাগ (জায়্যিদ জিদ্দান)</td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>{toBn(item.stats.first)} জন</td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td>২য় বিভাগ (জায়্যিদ)</td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>{toBn(item.stats.second)} জন</td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td>৩য় বিভাগ (মাকবুল)</td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>{toBn(item.stats.third)} জন</td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td>উত্তীর্ণ (মোট পাস)</td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>
-                        <strong>{toBn(item.stats.passed)} জন</strong>
+            <div className="compare-sheet">
+              <div className="compare-title">ফলাফল তুলনামূলক প্রতিবেদন</div>
+              <div className="compare-sub">
+                {compareMode === "exam"
+                  ? "পরীক্ষাভিত্তিক তুলনা"
+                  : "শিক্ষাবর্ষভিত্তিক তুলনা"}{" "}
+                —{" "}
+                {compareClassId === "all"
+                  ? "সকল সক্রিয় জামাত (সমন্বিত)"
+                  : classes.find((c) => c.id === compareClassId)?.name || ""}
+              </div>
+
+              <div className="scroll compare-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>বিবরণ</th>
+                      {compareResults.map((item) => (
+                        <th key={item.id}>
+                          <div>{item.title}</div>
+                          <small style={{ fontWeight: 400 }}>{item.subtitle}</small>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td>
+                        <strong>মোট পরীক্ষার্থী</strong>
                       </td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td>ফেল (রাসিব)</td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>{toBn(item.stats.fail)} জন</td>
-                    ))}
-                  </tr>
-                  <tr>
-                    <td>অনুপস্থিত</td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>{toBn(item.stats.absent)} জন</td>
-                    ))}
-                  </tr>
-                  <tr style={{ backgroundColor: "#f0fdfa" }}>
-                    <td>
-                      <strong>পাসের হার</strong>
-                    </td>
-                    {compareResults.map((item) => (
-                      <td key={item.id}>
-                        <strong style={{ color: "#0f766e", fontSize: "15px" }}>
-                          {item.stats.passRate}
-                        </strong>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>{toBn(item.stats.total)} জন</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td>অংশগ্রহণকারী</td>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>{toBn(item.stats.attended)} জন</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td>মুমতায</td>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>{toBn(item.stats.mumtaz)} জন</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td>১ম বিভাগ (জায়্যিদ জিদ্দান)</td>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>{toBn(item.stats.first)} জন</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td>২য় বিভাগ (জায়্যিদ)</td>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>{toBn(item.stats.second)} জন</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td>৩য় বিভাগ (মাকবুল)</td>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>{toBn(item.stats.third)} জন</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td>উত্তীর্ণ (মোট পাস)</td>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>
+                          <strong>{toBn(item.stats.passed)} জন</strong>
+                        </td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td>ফেল (রাসিব)</td>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>{toBn(item.stats.fail)} জন</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <td>অনুপস্থিত</td>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>{toBn(item.stats.absent)} জন</td>
+                      ))}
+                    </tr>
+                    <tr className="highlight-row">
+                      <td>
+                        <strong>পাসের হার</strong>
                       </td>
-                    ))}
-                  </tr>
-                </tbody>
-              </table>
+                      {compareResults.map((item) => (
+                        <td key={item.id}>
+                          <strong>{item.stats.passRate}</strong>
+                        </td>
+                      ))}
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="compare-sign">নাজেমে ইমতিহানের স্বাক্ষর</div>
             </div>
           )}
-        </div>
+        </>
       )}
 
-      {/* মূল শিক্ষাবর্ষ ও পরীক্ষার তালিকা */}
+      {/* এক নজরে ফলাফল */}
       {showGlance && (
         <GlanceReport
           exams={exams}
@@ -1613,6 +1904,7 @@ export default function Exams() {
         />
       )}
 
+      {/* মূল শিক্ষাবর্ষ ও পরীক্ষার তালিকা */}
       {!showCompare && !showGlance && (
         <>
           <div className="card no-print">
@@ -1638,8 +1930,10 @@ export default function Exams() {
                 const yrExams = getExamsForYear(yr);
                 const isExpanded = expandedYear === yr || Boolean(searchQuery.trim());
 
-                const totalClassesCount = classes.length;
-                const totalPossibleSlots = yrExams.length * totalClassesCount;
+                const totalPossibleSlots = yrExams.reduce(
+                  (acc, ex) => acc + getActiveClassesForExam(ex, classes).length,
+                  0
+                );
                 const publishedSlots = yrExams.reduce(
                   (acc, ex) => acc + (ex.publishedClasses?.length || 0),
                   0
@@ -1761,6 +2055,7 @@ export default function Exams() {
                           const isOpen = openTabIds.includes(ex.id);
                           const isCurrent = activeExamId === ex.id;
                           const pubCount = ex.publishedClasses?.length || 0;
+                          const activeClsCount = getActiveClassesForExam(ex, classes).length;
 
                           return (
                             <div
@@ -1796,7 +2091,7 @@ export default function Exams() {
                                   marginTop: "4px",
                                 }}
                               >
-                                প্রকাশিত: {toBn(pubCount)} / {toBn(classes.length)} জামাত
+                                প্রকাশিত: {toBn(pubCount)} / {toBn(activeClsCount)} জামাত
                               </div>
                             </div>
                           );
@@ -1907,17 +2202,35 @@ export default function Exams() {
                   </thead>
                   <tbody>
                     {classes.map((c) => {
+                      const excluded = currentExam.excludedClasses?.includes(c.id);
                       const published = currentExam.publishedClasses?.includes(c.id);
                       const locked = currentExam.lockedClasses?.includes(c.id);
                       const activeSubjects = getSubjectsForExam(currentExam, c);
                       const att = attendanceMap[currentExam.id]?.[c.id];
 
                       return (
-                        <tr key={c.id}>
-                          <td>{c.name}</td>
-                          <td>{toBn(activeSubjects.length)}টি</td>
+                        <tr
+                          key={c.id}
+                          style={{
+                            opacity: excluded ? 0.6 : 1,
+                            backgroundColor: excluded ? "#f8fafc" : undefined,
+                          }}
+                        >
                           <td>
-                            {att ? (
+                            <span style={{ textDecoration: excluded ? "line-through" : "none" }}>
+                              {c.name}
+                            </span>
+                            {excluded && (
+                              <div style={{ fontSize: "11.5px", color: "#dc2626" }}>
+                                (এই পরীক্ষায় বাদ)
+                              </div>
+                            )}
+                          </td>
+                          <td>{excluded ? "—" : `${toBn(activeSubjects.length)}টি`}</td>
+                          <td>
+                            {excluded ? (
+                              <span className="muted">বাদ রাখা হয়েছে</span>
+                            ) : att ? (
                               <div>
                                 <div>
                                   <strong>অংশগ্রহণ: {toBn(att.participated)}</strong> /{" "}
@@ -1940,56 +2253,75 @@ export default function Exams() {
                             )}
                           </td>
                           <td>
-                            {published
+                            {excluded
+                              ? "বাদ"
+                              : published
                               ? "প্রকাশিত"
                               : locked
                               ? "লক (প্রকাশ অসম্পূর্ণ)"
                               : "খোলা"}
                           </td>
                           <td className="row">
+                            {!excluded && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  disabled={busy || published}
+                                  onClick={() => openSubjectEditor(c)}
+                                >
+                                  কিতাব
+                                </button>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  disabled={busy || published}
+                                  onClick={() => syncFromMaster(c)}
+                                >
+                                  সিঙ্ক
+                                </button>
+                                <button
+                                  type="button"
+                                  className="secondary"
+                                  disabled={busy}
+                                  onClick={() => check(c)}
+                                >
+                                  যাচাই
+                                </button>
+                                {!published && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => changePublish(c, true)}
+                                  >
+                                    প্রকাশ
+                                  </button>
+                                )}
+                                {(published || locked) && (
+                                  <button
+                                    type="button"
+                                    className="danger"
+                                    disabled={busy}
+                                    onClick={() => changePublish(c, false)}
+                                  >
+                                    বাতিল
+                                  </button>
+                                )}
+                              </>
+                            )}
                             <button
                               type="button"
                               className="secondary"
                               disabled={busy || published}
-                              onClick={() => openSubjectEditor(c)}
+                              onClick={() => toggleExcludeClass(c)}
+                              title={
+                                excluded
+                                  ? "এই জামাতটি পুনরায় পরীক্ষায় যুক্ত করুন"
+                                  : "এই পরীক্ষার জন্য জামাতটি বাদ রাখুন"
+                              }
                             >
-                              কিতাব
+                              {excluded ? "ফিরিয়ে আনুন" : "জামাত বাদ"}
                             </button>
-                            <button
-                              type="button"
-                              className="secondary"
-                              disabled={busy || published}
-                              onClick={() => syncFromMaster(c)}
-                            >
-                              সিঙ্ক
-                            </button>
-                            <button
-                              type="button"
-                              className="secondary"
-                              disabled={busy}
-                              onClick={() => check(c)}
-                            >
-                              যাচাই
-                            </button>
-                            {!published && (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => changePublish(c, true)}
-                              >
-                                প্রকাশ
-                              </button>
-                            )}
-                            {(published || locked) && (
-                              <button
-                                type="button"
-                                className="danger"
-                                disabled={busy}
-                                onClick={() => changePublish(c, false)}
-                              >
-                                বাতিল
-                              </button>
-                            )}
                           </td>
                         </tr>
                       );
