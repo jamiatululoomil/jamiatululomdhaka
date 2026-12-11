@@ -28,8 +28,69 @@ function statusLabel(st) {
   return "সক্রিয়";
 }
 
-// বর্ষ + দাখিলা মিলিয়ে অনন্য কি তৈরি (প্রতি বছর নতুন দাখিলা হিসেবে আলাদা থাকবে)
+// বর্ষ + দাখিলা মিলিয়ে অনন্য কি তৈরি (প্রতি বছর নতুন দাখিলা হিসেবে আলাদা থাকবে)
 const makeRecordKey = (year, dakhila) => `${year}__${dakhila}`;
+
+// একটি লাইনকে ট্যাব (Excel কপি) বা কমা দিয়ে আলাদা করা
+function splitSpreadsheetLine(line) {
+  if (line.includes("\t")) {
+    return line.split("\t").map((cell) => cell.trim());
+  }
+  return line.split(",").map((cell) => cell.trim());
+}
+
+// "জামাতের নাম, দাখিলা, রোল, নাম, পিতার নাম, জন্মতারিখ" ফরম্যাট পার্স করা
+function parseRowsWithClassName(rawText) {
+  const lines = String(rawText || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const rows = [];
+  const errors = [];
+
+  lines.forEach((line, idx) => {
+    const lineNo = idx + 1;
+    const cols = splitSpreadsheetLine(line);
+    const className = (cols[0] || "").trim();
+    const dakhila = toEn(cols[1] || "").trim();
+    const rollRaw = toEn(cols[2] || "").trim();
+    const roll = Number(rollRaw);
+    const name = (cols[3] || "").trim();
+    const father = (cols[4] || "").trim();
+    const dob = toEn(cols[5] || "").trim();
+
+    if (!className) {
+      errors.push(`লাইন ${toBn(lineNo)}: জামাতের নাম দেওয়া হয়নি।`);
+      return;
+    }
+    if (!dakhila) {
+      errors.push(`লাইন ${toBn(lineNo)}: দাখিলা নম্বর দেওয়া হয়নি।`);
+      return;
+    }
+    if (!rollRaw || !Number.isFinite(roll) || roll <= 0) {
+      errors.push(`লাইন ${toBn(lineNo)}: সঠিক রোল নম্বর দিন।`);
+      return;
+    }
+    if (!name) {
+      errors.push(`লাইন ${toBn(lineNo)}: ছাত্রের নাম দেওয়া হয়নি।`);
+      return;
+    }
+
+    rows.push({
+      lineNo,
+      className,
+      studentId: dakhila,
+      dakhila,
+      roll,
+      name,
+      father,
+      dob,
+    });
+  });
+
+  return { rows, errors };
+}
 
 export default function Students() {
   const [classes, setClasses] = useState([]);
@@ -56,10 +117,23 @@ export default function Students() {
     status: "active",
   });
 
-  // এক্সেল পপ-আপ মোডাল স্টেট
+  // এক্সেল পপ-আপ মোডাল স্টেট (excelMode: "by_class" | "with_class_name")
   const [excelModalOpen, setExcelModalOpen] = useState(false);
+  const [excelMode, setExcelMode] = useState("with_class_name");
+  const [excelYear, setExcelYear] = useState("");
+  const [excelClassId, setExcelClassId] = useState("");
   const [text, setText] = useState("");
   const [overwrite, setOverwrite] = useState(false);
+
+  // আগের বর্ষ থেকে পরের জামাতে উত্তীর্ণকরণ (Promotion) মোডাল স্টেট
+  const [promoModalOpen, setPromoModalOpen] = useState(false);
+  const [fromYear, setFromYear] = useState("");
+  const [fromClassId, setFromClassId] = useState("");
+  const [toYear, setToYear] = useState("");
+  const [toClassId, setToClassId] = useState("");
+  const [promoCandidates, setPromoCandidates] = useState([]);
+  const [selectedPromoKeys, setSelectedPromoKeys] = useState(new Set());
+  const [keepOldRoll, setKeepOldRoll] = useState(true);
 
   // ইনলাইন এডিট স্টেট
   const [editingId, setEditingId] = useState(null);
@@ -74,6 +148,16 @@ export default function Students() {
   const { busy, run, view } = useAction();
   const year = toEn(session).replace(/\//g, "-").trim();
 
+  // সিরিয়াল অনুযায়ী পরের জামাত খুঁজে বের করা
+  const findNextClassId = (clsList, currentClsId) => {
+    if (!clsList.length || !currentClsId) return clsList[0]?.id || "";
+    const idx = clsList.findIndex((c) => c.id === currentClsId);
+    if (idx >= 0 && idx + 1 < clsList.length) {
+      return clsList[idx + 1].id;
+    }
+    return "";
+  };
+
   useEffect(() => {
     run(async () => {
       const [clsList, sessSnap] = await Promise.all([
@@ -82,7 +166,10 @@ export default function Students() {
           () => null
         ),
       ]);
-      setClasses(clsList);
+      const sortedClasses = [...clsList].sort(
+        (a, b) => (a.order ?? 999999) - (b.order ?? 999999)
+      );
+      setClasses(sortedClasses);
 
       const yrSet = new Set();
       if (sessSnap) {
@@ -96,9 +183,14 @@ export default function Students() {
       if (sorted.length > 0) {
         setSession((prev) => prev || sorted[0]);
         setExpandedYear((prev) => prev || sorted[0]);
+        setExcelYear((prev) => prev || sorted[0]);
+        setFromYear((prev) => prev || sorted[1] || sorted[0]);
+        setToYear((prev) => prev || sorted[0]);
       }
-      if (clsList.length > 0) {
-        setModalClassId((prev) => prev || clsList[0].id);
+      if (sortedClasses.length > 0) {
+        setModalClassId((prev) => prev || sortedClasses[0].id);
+        setFromClassId((prev) => prev || sortedClasses[0].id);
+        setToClassId((prev) => prev || sortedClasses[1]?.id || sortedClasses[0].id);
       }
     });
   }, []);
@@ -108,10 +200,172 @@ export default function Students() {
     setEditingId(null);
   }, [year, classId]);
 
+  // উত্তীর্ণ করার জন্য উৎস জামাতের ছাত্র তালিকা লোড করা
+  const loadPromoCandidates = async (srcYear, srcClassId) => {
+    const cleanSrcYear = toEn(srcYear).replace(/\//g, "-").trim();
+    if (!cleanSrcYear || !srcClassId) {
+      setPromoCandidates([]);
+      setSelectedPromoKeys(new Set());
+      return;
+    }
+    const rows = await getEnrollments(cleanSrcYear, srcClassId);
+    const mapped = rows.map((r) => ({
+      ...r,
+      dakhila: toEn(String(r.dakhila || r.studentId || "")).trim(),
+      dob: r.dob || "",
+      status: r.status || "active",
+    }));
+    setPromoCandidates(mapped);
+    // ডিফল্টভাবে 'left' ছাড়া বাকি ছাত্রদের সিলেক্ট রাখা
+    const initialSelected = new Set(
+      mapped.filter((m) => m.status !== "left").map((m) => m.id)
+    );
+    setSelectedPromoKeys(initialSelected);
+  };
+
+  const openPromoModal = () => {
+    const defaultFromYear = sessions.length > 1 ? sessions[1] : year || sessions[0] || "";
+    const defaultToYear = year || sessions[0] || "";
+    const defaultFromClass = classId || classes[0]?.id || "";
+    const defaultToClass = findNextClassId(classes, defaultFromClass);
+
+    setFromYear(defaultFromYear);
+    setToYear(defaultToYear);
+    setFromClassId(defaultFromClass);
+    setToClassId(defaultToClass);
+    setPromoModalOpen(true);
+
+    run(() => loadPromoCandidates(defaultFromYear, defaultFromClass));
+  };
+
+  const handlePromoSourceChange = (nextFromYear, nextFromClassId) => {
+    setFromYear(nextFromYear);
+    setFromClassId(nextFromClassId);
+    const suggestedNextClass = findNextClassId(classes, nextFromClassId);
+    if (suggestedNextClass) {
+      setToClassId(suggestedNextClass);
+    }
+    run(() => loadPromoCandidates(nextFromYear, nextFromClassId));
+  };
+
+  const togglePromoCandidate = (id) => {
+    setSelectedPromoKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  // নির্বাচিত ছাত্রদের নতুন শিক্ষাবর্ষ ও পরের জামাতে উত্তীর্ণ করা
+  const executePromotion = () =>
+    run(async () => {
+      const cleanFromYr = toEn(fromYear).replace(/\//g, "-").trim();
+      const cleanToYr = toEn(toYear).replace(/\//g, "-").trim();
+
+      if (!cleanFromYr || !fromClassId) {
+        throw new Error("আগের শিক্ষাবর্ষ ও জামাত নির্বাচন করুন।");
+      }
+      if (!cleanToYr || !toClassId) {
+        throw new Error("নতুন শিক্ষাবর্ষ ও পরের জামাত নির্বাচন করুন।");
+      }
+      if (cleanFromYr === cleanToYr && fromClassId === toClassId) {
+        throw new Error("একই বর্ষ ও একই জামাতে উত্তীর্ণ করা যাবে না।");
+      }
+
+      const chosenStudents = promoCandidates.filter((c) => selectedPromoKeys.has(c.id));
+      if (!chosenStudents.length) {
+        throw new Error("উত্তীর্ণ করার জন্য অন্তত একজন ছাত্র নির্বাচন করুন।");
+      }
+
+      const targetExisting = await getEnrollments(cleanToYr, toClassId);
+      const usedRolls = new Set(targetExisting.map((r) => Number(r.roll)));
+      let nextRollCounter =
+        targetExisting.reduce((max, r) => Math.max(max, Number(r.roll) || 0), 0) + 1;
+
+      const writes = [];
+      for (const st of chosenStudents) {
+        const dakhilaCode = toEn(String(st.dakhila || st.studentId || "")).trim();
+        if (!dakhilaCode) {
+          throw new Error(`"${st.name}" ছাত্রের দাখিলা নম্বর নেই।`);
+        }
+
+        let assignedRoll = Number(st.roll) || 0;
+        if (!keepOldRoll || !assignedRoll || usedRolls.has(assignedRoll)) {
+          while (usedRolls.has(nextRollCounter)) {
+            nextRollCounter += 1;
+          }
+          assignedRoll = nextRollCounter;
+          nextRollCounter += 1;
+        }
+        usedRolls.add(assignedRoll);
+
+        const newRecordKey = makeRecordKey(cleanToYr, dakhilaCode);
+        const dobVal = toEn(String(st.dob || "")).trim();
+
+        writes.push([
+          doc(db, "students", newRecordKey),
+          {
+            studentId: dakhilaCode,
+            dakhila: dakhilaCode,
+            session: cleanToYr,
+            name: st.name || "",
+            father: st.father || "",
+            dob: dobVal,
+            promotedFromSession: cleanFromYr,
+            promotedFromClassId: fromClassId,
+          },
+        ]);
+
+        writes.push([
+          doc(db, "enrollments", newRecordKey),
+          {
+            session: cleanToYr,
+            classId: toClassId,
+            studentId: dakhilaCode,
+            dakhila: dakhilaCode,
+            roll: assignedRoll,
+            name: st.name || "",
+            father: st.father || "",
+            dob: dobVal,
+            status: "active",
+            promotedFromSession: cleanFromYr,
+            promotedFromClassId: fromClassId,
+          },
+        ]);
+      }
+
+      await inBatches(writes, (b, [ref, data]) => b.set(ref, data, { merge: true }));
+
+      setPromoModalOpen(false);
+      setSession(cleanToYr);
+      setExpandedYear(cleanToYr);
+      setClassId(toClassId);
+      await load(cleanToYr, toClassId);
+    }, `${toBn(selectedPromoKeys.size)} জন ছাত্র পরের জামাতে উত্তীর্ণ হয়েছে।`);
+
   const openAddStudentModalForClass = (yr, clsId) => {
     setModalYear(yr);
     setModalClassId(clsId);
     setAddModalOpen(true);
+  };
+
+  // অপশন ১: জামাতের অধীনে এক্সেল মোডাল খোলা
+  const openExcelModalForClass = (yr, clsId) => {
+    setExcelMode("by_class");
+    setExcelYear(toEn(yr).replace(/\//g, "-").trim());
+    setExcelClassId(clsId);
+    setText("");
+    setExcelModalOpen(true);
+  };
+
+  // অপশন ২: উপরের বাটন থেকে জামাতের নামসহ এক্সেল মোডাল খোলা
+  const openTopExcelModal = () => {
+    setExcelMode("with_class_name");
+    setExcelYear(year || sessions[0] || "");
+    setExcelClassId("");
+    setText("");
+    setExcelModalOpen(true);
   };
 
   const load = async (targetYear = year, targetClassId = classId) => {
@@ -213,52 +467,123 @@ export default function Students() {
     }, "ছাত্র যোগ হয়েছে।");
   };
 
-  // এক্সেল পপ-আপ থেকে বাল্ক ইম্পোর্ট
+  // এক্সেল পপ-আপ থেকে বাল্ক ইম্পোর্ট (১. জামাতের অধীনে | ২. জামাতের নাম হুবহু মিলিয়ে)
   const importRows = () =>
     run(async () => {
-      if (!year || !classId) {
-        throw new Error("শিক্ষাবর্ষ ও জামাত নির্বাচন করুন।");
+      const targetYr = toEn(excelYear || year).replace(/\//g, "-").trim();
+      if (!targetYr) {
+        throw new Error("শিক্ষাবর্ষ নির্বাচন করুন।");
       }
-      const { rows, errors } = parseStudentRows(text);
-      if (!rows.length && !errors.length) throw new Error("ছাত্রের তালিকা দিন।");
 
-      const current = await getEnrollments(year, classId);
-      const incoming = new Set(rows.map((r) => String(r.studentId).trim()));
+      let preparedItems = [];
+      const errors = [];
 
-      for (const r of rows) {
-        const dakhilaCode = toEn(String(r.studentId || "")).trim();
-        const clash = current.find(
-          (c) => Number(c.roll) === Number(r.roll) && !incoming.has(String(c.dakhila || c.studentId))
+      if (excelMode === "by_class") {
+        if (!excelClassId) {
+          throw new Error("জামাত নির্বাচন করুন।");
+        }
+        const parsed = parseStudentRows(text);
+        if (!parsed.rows.length && !parsed.errors.length) {
+          throw new Error("ছাত্রের তালিকা দিন।");
+        }
+        errors.push(...parsed.errors);
+        preparedItems = parsed.rows.map((r) => ({
+          ...r,
+          targetClassId: excelClassId,
+        }));
+      } else {
+        const parsed = parseRowsWithClassName(text);
+        if (!parsed.rows.length && !parsed.errors.length) {
+          throw new Error("ছাত্রের তালিকা দিন (জামাতের নাম, দাখিলা, রোল, নাম...)।");
+        }
+        errors.push(...parsed.errors);
+
+        const exactClassMap = new Map();
+        for (const c of classes) {
+          const exactName = String(c.name || "").trim();
+          if (exactName && !exactClassMap.has(exactName)) {
+            exactClassMap.set(exactName, c.id);
+          }
+        }
+
+        for (const r of parsed.rows) {
+          const matchedClassId = exactClassMap.get(r.className.trim());
+          if (!matchedClassId) {
+            errors.push(
+              `লাইন ${toBn(r.lineNo)}: "${r.className}" নামে কোনো জামাত নেই। হুবহু একই নামের জামাত থাকতে হবে।`
+            );
+          } else {
+            preparedItems.push({
+              ...r,
+              targetClassId: matchedClassId,
+            });
+          }
+        }
+      }
+
+      if (errors.length) {
+        throw new Error(errors.join("\n"));
+      }
+
+      const byClass = new Map();
+      for (const item of preparedItems) {
+        if (!byClass.has(item.targetClassId)) {
+          byClass.set(item.targetClassId, []);
+        }
+        byClass.get(item.targetClassId).push(item);
+      }
+
+      for (const [clsTargetId, clsItems] of byClass.entries()) {
+        const current = await getEnrollments(targetYr, clsTargetId);
+        const incomingIds = new Set(
+          clsItems.map((r) => toEn(String(r.studentId || "")).trim())
         );
-        if (clash) errors.push(`রোল ${toBn(r.roll)} আগে থেকেই ${clash.name}-এর`);
 
-        const recordKey = makeRecordKey(year, dakhilaCode);
-        const [student, enrolled] = await Promise.all([
-          getDoc(doc(db, "students", recordKey)),
-          getDoc(doc(db, "enrollments", recordKey)),
-        ]);
+        for (const r of clsItems) {
+          const dakhilaCode = toEn(String(r.studentId || "")).trim();
+          const clash = current.find(
+            (c) =>
+              Number(c.roll) === Number(r.roll) &&
+              !incomingIds.has(toEn(String(c.dakhila || c.studentId || "")).trim())
+          );
+          if (clash) {
+            errors.push(`রোল ${toBn(r.roll)} আগে থেকেই ${clash.name}-এর`);
+          }
 
-        if (!overwrite && student.exists() && student.data().name !== r.name) {
-          errors.push(`দাখিলা ${toBn(dakhilaCode)} আগে থেকেই "${student.data().name}" নামে আছে`);
-        }
-        if (enrolled.exists() && enrolled.data().classId !== classId) {
-          errors.push(`দাখিলা ${toBn(dakhilaCode)} এই বর্ষে অন্য জামাতে আছে`);
+          const recordKey = makeRecordKey(targetYr, dakhilaCode);
+          const [student, enrolled] = await Promise.all([
+            getDoc(doc(db, "students", recordKey)),
+            getDoc(doc(db, "enrollments", recordKey)),
+          ]);
+
+          if (!overwrite && student.exists() && student.data().name !== r.name) {
+            errors.push(
+              `দাখিলা ${toBn(dakhilaCode)} আগে থেকেই "${student.data().name}" নামে আছে`
+            );
+          }
+          if (enrolled.exists() && enrolled.data().classId !== clsTargetId) {
+            errors.push(
+              `দাখিলা ${toBn(dakhilaCode)} এই বর্ষে অন্য জামাতে আছে`
+            );
+          }
         }
       }
 
-      if (errors.length) throw new Error(errors.join("\n"));
+      if (errors.length) {
+        throw new Error(errors.join("\n"));
+      }
 
-      const writes = rows.flatMap((r) => {
+      const writes = preparedItems.flatMap((r) => {
         const dakhilaCode = toEn(String(r.studentId || "")).trim();
         const dobVal = toEn(String(r.dob || "")).trim();
-        const recordKey = makeRecordKey(year, dakhilaCode);
+        const recordKey = makeRecordKey(targetYr, dakhilaCode);
         return [
           [
             doc(db, "students", recordKey),
             {
               studentId: dakhilaCode,
               dakhila: dakhilaCode,
-              session: year,
+              session: targetYr,
               name: r.name,
               father: r.father,
               dob: dobVal,
@@ -267,8 +592,8 @@ export default function Students() {
           [
             doc(db, "enrollments", recordKey),
             {
-              session: year,
-              classId,
+              session: targetYr,
+              classId: r.targetClassId,
               studentId: dakhilaCode,
               dakhila: dakhilaCode,
               roll: r.roll,
@@ -284,7 +609,17 @@ export default function Students() {
       await inBatches(writes, (b, [ref, data]) => b.set(ref, data, { merge: true }));
       setText("");
       setExcelModalOpen(false);
-      await load();
+
+      const refreshClassId =
+        excelMode === "by_class"
+          ? excelClassId
+          : preparedItems[0]?.targetClassId || classId;
+
+      setSession(targetYr);
+      setClassId(refreshClassId);
+      if (refreshClassId) {
+        await load(targetYr, refreshClassId);
+      }
     }, "তালিকা সংরক্ষণ হয়েছে।");
 
   // ইনলাইন এডিট শুরু
@@ -343,7 +678,7 @@ export default function Students() {
       await load();
     }, `অবস্থা "${statusLabel(nextStatus)}" করা হয়েছে।`);
 
-  // ছাত্র বাদ দেওয়া
+  // ছাত্র বাদ দেওয়া
   const remove = (s) =>
     confirm(
       `"${s.name}" (দাখিলা ${toBn(s.dakhila || s.studentId)}, রোল ${toBn(
@@ -406,26 +741,43 @@ export default function Students() {
   };
 
   const modalClassName = classes.find((c) => c.id === modalClassId)?.name || "";
+  const excelTargetClassName = classes.find((c) => c.id === excelClassId)?.name || "";
 
   return (
     <>
       <div
         className="row no-print"
-        style={{ justifyContent: "space-between", alignItems: "center" }}
+        style={{ justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}
       >
         <h1 style={{ margin: 0 }}>ছাত্র ব্যবস্থাপনা</h1>
-        <button
-          type="button"
-          className="secondary"
-          onClick={() => setExcelModalOpen(true)}
-        >
-          এক্সেল থেকে তালিকা যোগ করুন
-        </button>
+        <div className="row" style={{ gap: "8px" }}>
+          <button
+            type="button"
+            className="secondary"
+            onClick={openPromoModal}
+          >
+            আগের বর্ষ থেকে উত্তীর্ণ করুন
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            onClick={openTopExcelModal}
+          >
+            এক্সেল থেকে তালিকা যোগ করুন
+          </button>
+        </div>
       </div>
 
-      {/* শিক্ষাবর্ষের লিস্ট (ভেতরে প্রতিটি জামাতের অধীনে "+ ছাত্র যোগ করুন" বাটন) + জামাত ড্রপডাউন */}
+      {/* শিক্ষাবর্ষের লিস্ট */}
       <div className="card no-print">
-        <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginBottom: "14px" }}>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: "8px",
+            marginBottom: "14px",
+          }}
+        >
           {sessions.length === 0 && (
             <p className="muted">
               কোনো শিক্ষাবর্ষ পাওয়া যায়নি। আগে পরীক্ষা পেজ থেকে শিক্ষাবর্ষ তৈরি করুন।
@@ -490,6 +842,7 @@ export default function Students() {
                             alignItems: "center",
                             justifyContent: "space-between",
                             gap: "8px",
+                            flexWrap: "wrap",
                             padding: "6px 8px",
                             borderRadius: "6px",
                             backgroundColor: active ? "#eef2ff" : "#f8fafc",
@@ -507,14 +860,24 @@ export default function Students() {
                             {c.name}
                           </button>
 
-                          <button
-                            type="button"
-                            className="secondary"
-                            disabled={busy}
-                            onClick={() => openAddStudentModalForClass(yr, c.id)}
-                          >
-                            + ছাত্র যোগ করুন
-                          </button>
+                          <div className="row" style={{ gap: "6px" }}>
+                            <button
+                              type="button"
+                              className="secondary"
+                              disabled={busy}
+                              onClick={() => openExcelModalForClass(yr, c.id)}
+                            >
+                              এক্সেল যোগ
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary"
+                              disabled={busy}
+                              onClick={() => openAddStudentModalForClass(yr, c.id)}
+                            >
+                              + ছাত্র যোগ করুন
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
@@ -554,7 +917,11 @@ export default function Students() {
         <div className="card scroll">
           <div
             className="row"
-            style={{ justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}
+            style={{
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: "10px",
+            }}
           >
             <h2 style={{ margin: 0 }}>
               মোট {toBn(list.length)} জন{" "}
@@ -631,8 +998,10 @@ export default function Students() {
                           value={editForm.dob}
                           onChange={(e) => setEditForm({ ...editForm, dob: e.target.value })}
                         />
+                      ) : s.dob ? (
+                        toBn(s.dob)
                       ) : (
-                        s.dob ? toBn(s.dob) : "—"
+                        "—"
                       )}
                     </td>
                     <td>
@@ -698,6 +1067,183 @@ export default function Students() {
         </div>
       )}
 
+      {/* আগের বর্ষ থেকে পরের জামাতে উত্তীর্ণকরণ (Promotion) মোডাল */}
+      {promoModalOpen && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            backgroundColor: "rgba(15, 23, 42, 0.55)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "16px",
+            zIndex: 999,
+          }}
+          onClick={() => setPromoModalOpen(false)}
+        >
+          <div
+            className="card"
+            style={{
+              width: "100%",
+              maxWidth: "700px",
+              maxHeight: "90vh",
+              overflowY: "auto",
+              backgroundColor: "#fff",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="row"
+              style={{
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: "10px",
+              }}
+            >
+              <h2 style={{ margin: 0 }}>আগের বর্ষ থেকে পরের জামাতে উত্তীর্ণ করুন</h2>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setPromoModalOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="row" style={{ gap: "10px", marginBottom: "10px" }}>
+              <Select
+                label="আগের শিক্ষাবর্ষ"
+                value={fromYear}
+                onChange={(v) => handlePromoSourceChange(v, fromClassId)}
+                options={sessions.map((yr) => ({ value: yr, label: toBn(yr) }))}
+              />
+              <Select
+                label="আগের জামাত"
+                value={fromClassId}
+                onChange={(v) => handlePromoSourceChange(fromYear, v)}
+                options={classes.map((c, i) => ({
+                  value: c.id,
+                  label: `${toBn(i + 1)}. ${c.name}`,
+                }))}
+              />
+            </div>
+
+            <div className="row" style={{ gap: "10px", marginBottom: "12px" }}>
+              <Select
+                label="নতুন শিক্ষাবর্ষ"
+                value={toYear}
+                onChange={(v) => setToYear(v)}
+                options={sessions.map((yr) => ({ value: yr, label: toBn(yr) }))}
+              />
+              <Select
+                label="পরের জামাত (সিরিয়াল অনুযায়ী)"
+                value={toClassId}
+                onChange={(v) => setToClassId(v)}
+                options={classes.map((c, i) => ({
+                  value: c.id,
+                  label: `${toBn(i + 1)}. ${c.name}`,
+                }))}
+              />
+            </div>
+
+            <label className="check" style={{ display: "block", marginBottom: "10px" }}>
+              <input
+                type="checkbox"
+                checked={keepOldRoll}
+                onChange={(e) => setKeepOldRoll(e.target.checked)}
+              />
+              আগের রোল নম্বর ঠিক রাখুন (ক্ল্যাশ করলে বা আনচেক থাকলে নতুন রোল বসবে)
+            </label>
+
+            <div
+              style={{
+                border: "1px solid #e2e8f0",
+                borderRadius: "8px",
+                padding: "8px",
+                maxHeight: "260px",
+                overflowY: "auto",
+              }}
+            >
+              <div
+                className="row"
+                style={{ justifyContent: "space-between", marginBottom: "6px" }}
+              >
+                <strong>
+                  ছাত্র নির্বাচন ({toBn(selectedPromoKeys.size)} / {toBn(promoCandidates.length)} জন)
+                </strong>
+                <div className="row" style={{ gap: "6px" }}>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() =>
+                      setSelectedPromoKeys(new Set(promoCandidates.map((c) => c.id)))
+                    }
+                  >
+                    সবাই
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setSelectedPromoKeys(new Set())}
+                  >
+                    কেউ নয়
+                  </button>
+                </div>
+              </div>
+
+              {promoCandidates.length === 0 ? (
+                <p className="muted" style={{ margin: "8px 0" }}>
+                  এই বর্ষ ও জামাতে কোনো ছাত্র পাওয়া যায়নি।
+                </p>
+              ) : (
+                promoCandidates.map((st) => (
+                  <label
+                    key={st.id}
+                    className="check"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "4px 6px",
+                      borderBottom: "1px solid #f1f5f9",
+                    }}
+                  >
+                    <span>
+                      <input
+                        type="checkbox"
+                        checked={selectedPromoKeys.has(st.id)}
+                        onChange={() => togglePromoCandidate(st.id)}
+                      />{" "}
+                      <strong>{st.name}</strong> (দাখিলা: {toBn(st.dakhila || st.studentId)}, রোল:{" "}
+                      {toBn(st.roll)})
+                    </span>
+                    <span className="muted">{statusLabel(st.status)}</span>
+                  </label>
+                ))
+              )}
+            </div>
+
+            <div className="row" style={{ marginTop: "14px", gap: "8px" }}>
+              <button
+                type="button"
+                disabled={busy || selectedPromoKeys.size === 0}
+                onClick={executePromotion}
+              >
+                {busy ? "অপেক্ষা করুন…" : "উত্তীর্ণ করুন"}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setPromoModalOpen(false)}
+              >
+                বন্ধ করুন
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* জামাতের অধীনে "ছাত্র যোগ করুন" পপ-আপ */}
       {addModalOpen && (
         <div
@@ -727,7 +1273,11 @@ export default function Students() {
           >
             <div
               className="row"
-              style={{ justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}
+              style={{
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: "10px",
+              }}
             >
               <h2 style={{ margin: 0 }}>
                 ছাত্র যোগ করুন — {modalClassName} ({modalYear ? toBn(modalYear) : ""})
@@ -842,7 +1392,7 @@ export default function Students() {
             className="card"
             style={{
               width: "100%",
-              maxWidth: "620px",
+              maxWidth: "640px",
               maxHeight: "90vh",
               overflowY: "auto",
               backgroundColor: "#fff",
@@ -851,10 +1401,20 @@ export default function Students() {
           >
             <div
               className="row"
-              style={{ justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}
+              style={{
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: "8px",
+              }}
             >
               <h2 style={{ margin: 0 }}>
-                এক্সেল থেকে তালিকা যোগ করুন {year ? `(${toBn(year)})` : ""}
+                {excelMode === "by_class"
+                  ? `এক্সেল যোগ — ${excelTargetClassName} (${
+                      excelYear ? toBn(excelYear) : ""
+                    })`
+                  : `এক্সেল থেকে তালিকা যোগ করুন (${
+                      excelYear ? toBn(excelYear) : ""
+                    })`}
               </h2>
               <button
                 type="button"
@@ -864,17 +1424,44 @@ export default function Students() {
                 ✕
               </button>
             </div>
+
+            {excelMode === "with_class_name" && (
+              <div className="row" style={{ marginBottom: "10px" }}>
+                <Select
+                  label="শিক্ষাবর্ষ"
+                  value={excelYear}
+                  onChange={(v) => setExcelYear(v)}
+                  options={sessions.map((yr) => ({ value: yr, label: toBn(yr) }))}
+                />
+              </div>
+            )}
+
             <p className="muted">
-              এক্সেল থেকে কলামগুলো কপি করে পেস্ট করুন। ক্রম: দাখিলা, রোল, নাম, পিতার নাম,
-              জন্মতারিখ। শিরোনামের লাইন দেবেন না।
+              {excelMode === "by_class" ? (
+                <>
+                  এই জামাতের তালিকা পেস্ট করুন। ক্রম:{" "}
+                  <strong>দাখিলা, রোল, নাম, পিতার নাম, জন্মতারিখ</strong>। শিরোনামের লাইন দেবেন না।
+                </>
+              ) : (
+                <>
+                  এক্সেল থেকে কপি করে পেস্ট করুন। ক্রম:{" "}
+                  <strong>জামাতের নাম, দাখিলা, রোল, নাম, পিতার নাম, জন্মতারিখ</strong>। জামাতের নাম একদম একই নামে থাকতে হবে; শিরোনামের লাইন দেবেন না।
+                </>
+              )}
             </p>
+
             <textarea
               rows={6}
               style={{ width: "100%" }}
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder={"101, 1, আব্দুল্লাহ, আব্দুর রহমান, 2008-01-15"}
+              placeholder={
+                excelMode === "by_class"
+                  ? "101, 1, আব্দুল্লাহ, আব্দুর রহমান, 2008-01-15"
+                  : "শরহে বেকায়া, 101, 1, আব্দুল্লাহ, আব্দুর রহমান, 2008-01-15"
+              }
             />
+
             <label className="check" style={{ display: "block", marginTop: "10px" }}>
               <input
                 type="checkbox"
@@ -883,6 +1470,7 @@ export default function Students() {
               />
               আগের দাখিলার নাম ও তথ্য সংশোধন করতে দিন
             </label>
+
             <div className="row" style={{ marginTop: "14px", gap: "8px" }}>
               <button type="button" disabled={busy} onClick={importRows}>
                 {busy ? "অপেক্ষা করুন…" : "তালিকা সংরক্ষণ"}

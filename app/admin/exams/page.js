@@ -9,6 +9,8 @@ import {
   orderBy,
   query,
   updateDoc,
+  where,
+  writeBatch,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import {
@@ -27,9 +29,46 @@ import { Marksheet } from "@/components/sheets";
 const FIRST_PAGE_ROWS = 10;
 const OTHER_PAGE_ROWS = 15;
 
+// প্রতি বছর নির্দিষ্ট ৩টি পরীক্ষা
+const FIXED_EXAMS = [
+  { key: "1st", name: "১ম সাময়িক পরীক্ষা", order: 1 },
+  { key: "2nd", name: "২য় সাময়িক পরীক্ষা", order: 2 },
+  { key: "final", name: "বার্ষিক পরীক্ষা", order: 3 },
+];
+
+function resolveExamKey(exam) {
+  if (exam?.examKey) return exam.examKey;
+  const n = String(exam?.name || "");
+  if (n.includes("১ম")) return "1st";
+  if (n.includes("২য়")) return "2nd";
+  if (n.includes("বার্ষিক")) return "final";
+  return "";
+}
+
+// শুধু নির্দিষ্ট পরীক্ষার (১ম / ২য় / বার্ষিক) জন্য বৈধ মাস্টার কিতাব
+function getMasterSubjectsForExam(exam, cls) {
+  const key = resolveExamKey(exam);
+  const allMaster = cls?.subjects || [];
+  if (!key) return allMaster.map((s) => ({ ...s }));
+
+  return allMaster
+    .filter((s) => !Array.isArray(s.examKeys) || s.examKeys.includes(key))
+    .map(({ id, name, full, pass }) => ({ id, name, full, pass }));
+}
+
 function getSubjectsForExam(exam, cls) {
+  const allowedMaster = getMasterSubjectsForExam(exam, cls);
+  const allowedIds = new Set(allowedMaster.map((s) => s.id));
+  const allowedNames = new Set(allowedMaster.map((s) => s.name));
+
   const custom = exam?.examSubjects?.[cls.id];
-  return Array.isArray(custom) && custom.length > 0 ? custom : cls.subjects || [];
+  if (Array.isArray(custom) && custom.length > 0) {
+    return custom.filter(
+      (s) => allowedIds.has(s.id) || allowedNames.has(s.name)
+    );
+  }
+
+  return allowedMaster;
 }
 
 function isAbsentScore(v) {
@@ -113,6 +152,9 @@ function buildSummary(rows = []) {
     fail: 0,
     absent: 0,
     held: 0,
+    passed: 0,
+    attended: 0,
+    passRateNum: 0,
     passRate: "০.০০%",
   };
 
@@ -155,11 +197,12 @@ function buildSummary(rows = []) {
     }
   }
 
-  const passed = stats.mumtaz + stats.first + stats.second + stats.third;
-  const attended = Math.max(0, stats.total - stats.absent - stats.held);
-  if (attended > 0) {
-    const rate = ((passed / attended) * 100).toFixed(2);
-    stats.passRate = `${toBn(rate)}%`;
+  stats.passed = stats.mumtaz + stats.first + stats.second + stats.third;
+  stats.attended = Math.max(0, stats.total - stats.absent - stats.held);
+  if (stats.attended > 0) {
+    const rate = (stats.passed / stats.attended) * 100;
+    stats.passRateNum = rate;
+    stats.passRate = `${toBn(rate.toFixed(2))}%`;
   }
 
   return stats;
@@ -551,17 +594,340 @@ function TabulationPrintSheet({
   );
 }
 
+const EXAM_ORDER = ["১ম সাময়িক পরীক্ষা", "২য় সাময়িক পরীক্ষা", "বার্ষিক পরীক্ষা"];
+
+const COLUMNS = [
+  ["total", "মোট"],
+  ["attended", "অংশগ্রহণ"],
+  ["mumtaz", "মুমতায"],
+  ["first", "১ম বিভাগ"],
+  ["second", "২য় বিভাগ"],
+  ["third", "৩য় বিভাগ"],
+  ["passed", "মোট পাস"],
+  ["fail", "ফেল"],
+  ["absent", "অনুপস্থিত"],
+  ["held", "স্থগিত"],
+];
+
+function examRank(ex) {
+  const i = EXAM_ORDER.indexOf(ex.name);
+  return i === -1 ? 99 : i;
+}
+
+function StatCells({ stats }) {
+  return (
+    <>
+      {COLUMNS.map(([key]) => (
+        <td key={key}>{toBn(stats[key])}</td>
+      ))}
+      <td>
+        <strong>{stats.attended > 0 ? stats.passRate : "—"}</strong>
+      </td>
+    </>
+  );
+}
+
+function StatHeads() {
+  return (
+    <>
+      {COLUMNS.map(([key, label]) => (
+        <th key={key}>{label}</th>
+      ))}
+      <th>পাসের হার</th>
+    </>
+  );
+}
+
+function GlanceReport({
+  exams,
+  classes,
+  sessions,
+  buildSummary,
+  getSubjectsForExam,
+}) {
+  const [mode, setMode] = useState("year"); // "year" | "exam"
+  const [year, setYear] = useState("");
+  const [examId, setExamId] = useState("");
+  const [report, setReport] = useState(null);
+  const { busy, run, view } = useAction();
+
+  const selectedYear = year || sessions[0]?.name || "";
+  const selectedExamId = examId || exams[0]?.id || "";
+
+  const load = () => {
+    run(async () => {
+      setReport(null);
+
+      const targets =
+        mode === "year"
+          ? exams
+              .filter((x) => x.session === selectedYear)
+              .sort((a, b) => examRank(a) - examRank(b))
+          : exams.filter((x) => x.id === selectedExamId);
+
+      if (!targets.length) throw new Error("কোনো পরীক্ষা পাওয়া যায়নি।");
+
+      const settings = await getSettings();
+
+      const sections = await Promise.all(
+        targets.map(async (ex) => {
+          const results = await Promise.all(
+            classes.map(async (cls) => {
+              const data = await loadClassResults(
+                ex,
+                { ...cls, subjects: getSubjectsForExam(ex, cls) },
+                settings
+              );
+              const rows = data?.rows || [];
+              return {
+                id: cls.id,
+                name: cls.name,
+                rows,
+                stats: buildSummary(rows),
+                missing: data?.missing?.length || 0,
+                status: ex.publishedClasses?.includes(cls.id)
+                  ? "প্রকাশিত"
+                  : ex.lockedClasses?.includes(cls.id)
+                  ? "লক"
+                  : "খোলা",
+              };
+            })
+          );
+
+          const filled = results.filter((r) => r.rows.length > 0);
+          return {
+            id: ex.id,
+            name: ex.name,
+            session: ex.session,
+            classes: filled,
+            stats: buildSummary(filled.flatMap((r) => r.rows)),
+            missing: filled.reduce((sum, r) => sum + r.missing, 0),
+          };
+        })
+      );
+
+      setReport({
+        mode,
+        madrasaName: settings.madrasaName,
+        title:
+          mode === "year"
+            ? `শিক্ষাবর্ষ ${toBn(selectedYear)} হিজরী — এক নজরে ফলাফল`
+            : `${targets[0].name} ${toBn(targets[0].session)} হিজরী — এক নজরে ফলাফল`,
+        sections,
+      });
+    });
+  };
+
+  return (
+    <>
+      <style>{`
+        .glance-sheet {
+          font-family: "Kalpurush", "Hind Siliguri", "Noto Serif Bengali", serif;
+          background: #fff;
+          color: #000;
+          padding: 8px;
+        }
+        .glance-sheet .glance-title {
+          text-align: center;
+          font-size: 20px;
+          font-weight: 700;
+          margin-bottom: 12px;
+        }
+        .glance-sheet h3 {
+          margin: 14px 0 6px;
+          font-size: 16px;
+          break-after: avoid;
+        }
+        .glance-sheet table {
+          width: 100%;
+          border-collapse: collapse;
+        }
+        .glance-sheet th,
+        .glance-sheet td {
+          border: 1px solid #000;
+          padding: 4px 5px;
+          font-size: 12.5px;
+          text-align: center;
+          color: #000;
+        }
+        .glance-sheet tr {
+          break-inside: avoid;
+        }
+        .glance-sheet .total-row td {
+          font-weight: 700;
+          background: #e2e8f0;
+          -webkit-print-color-adjust: exact;
+          print-color-adjust: exact;
+        }
+        .glance-sign {
+          margin-top: 40px;
+          text-align: right;
+          font-size: 13px;
+          break-inside: avoid;
+        }
+        @media print {
+          @page { size: A4 landscape; margin: 8mm 10mm; }
+          .no-print { display: none !important; }
+          .glance-sheet { padding: 0; }
+          .glance-scroll { overflow: visible !important; }
+        }
+      `}</style>
+
+      <div className="card no-print">
+        <h2 style={{ marginTop: 0 }}>এক নজরে ফলাফল</h2>
+        <div className="row">
+          <label>
+            কী দেখবেন
+            <select
+              value={mode}
+              disabled={busy}
+              onChange={(e) => {
+                setMode(e.target.value);
+                setReport(null);
+              }}
+            >
+              <option value="year">একটি শিক্ষাবর্ষ</option>
+              <option value="exam">একটি পরীক্ষা</option>
+            </select>
+          </label>
+
+          {mode === "year" ? (
+            <label>
+              শিক্ষাবর্ষ
+              <select
+                value={selectedYear}
+                disabled={busy}
+                onChange={(e) => {
+                  setYear(e.target.value);
+                  setReport(null);
+                }}
+              >
+                {sessions.map((s) => (
+                  <option key={s.id} value={s.name}>
+                    {toBn(s.name)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <label>
+              পরীক্ষা
+              <select
+                value={selectedExamId}
+                disabled={busy}
+                onChange={(e) => {
+                  setExamId(e.target.value);
+                  setReport(null);
+                }}
+              >
+                {exams.map((ex) => (
+                  <option key={ex.id} value={ex.id}>
+                    {ex.name} ({toBn(ex.session)})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          <button type="button" disabled={busy} onClick={load}>
+            {busy ? "লোড হচ্ছে..." : "দেখুন"}
+          </button>
+          {report && (
+            <button type="button" className="secondary" onClick={() => window.print()}>
+              প্রিন্ট / PDF
+            </button>
+          )}
+        </div>
+      </div>
+
+      {view}
+
+      {report && (
+        <div className="glance-sheet">
+          <div className="glance-title">
+            <div>{report.madrasaName}</div>
+            <div>{report.title}</div>
+          </div>
+
+          {report.mode === "year" && (
+            <>
+              <h3>পরীক্ষাভিত্তিক সারাংশ</h3>
+              <div className="scroll glance-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>পরীক্ষা</th>
+                      <StatHeads />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {report.sections.map((sec) => (
+                      <tr key={sec.id}>
+                        <td>{sec.name}</td>
+                        <StatCells stats={sec.stats} />
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {report.sections.map((sec) => (
+            <div key={sec.id}>
+              <h3>
+                {sec.name} — জামাতভিত্তিক
+                {sec.missing > 0 && ` (অসম্পূর্ণ: ${toBn(sec.missing)}টি নম্বর বাকি)`}
+              </h3>
+              {sec.classes.length === 0 ? (
+                <p>কোনো পরীক্ষার্থী নেই।</p>
+              ) : (
+                <div className="scroll glance-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>জামাত</th>
+                        <StatHeads />
+                        <th>নম্বর বাকি</th>
+                        <th>অবস্থা</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sec.classes.map((c) => (
+                        <tr key={c.id}>
+                          <td>{c.name}</td>
+                          <StatCells stats={c.stats} />
+                          <td>{toBn(c.missing)}</td>
+                          <td>{c.status}</td>
+                        </tr>
+                      ))}
+                      <tr className="total-row">
+                        <td>সর্বমোট</td>
+                        <StatCells stats={sec.stats} />
+                        <td>{toBn(sec.missing)}</td>
+                        <td />
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          ))}
+
+          <div className="glance-sign">নাজেমে ইমতিহানের স্বাক্ষর</div>
+        </div>
+      )}
+    </>
+  );
+}
+
 export default function Exams() {
   const [sessionDocs, setSessionDocs] = useState([]);
   const [exams, setExams] = useState([]);
   const [classes, setClasses] = useState([]);
 
-  const [newYear, setNewYear] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedYear, setExpandedYear] = useState("");
-
-  const [addingForYear, setAddingForYear] = useState("");
-  const [inlineExamName, setInlineExamName] = useState("");
 
   const [openTabIds, setOpenTabIds] = useState([]);
   const [activeExamId, setActiveExamId] = useState("");
@@ -572,6 +938,16 @@ export default function Exams() {
   const [allSheets, setAllSheets] = useState(false);
   const [editingCls, setEditingCls] = useState(null);
   const [draftSubjects, setDraftSubjects] = useState([]);
+
+  // তুলনা (Comparison) পেজ/প্যানেল স্টেট
+  const [showCompare, setShowCompare] = useState(false);
+  const [compareMode, setCompareMode] = useState("exam"); // "exam" | "session"
+  const [compareClassId, setCompareClassId] = useState("all");
+  const [selectedExamIds, setSelectedExamIds] = useState([]);
+  const [selectedSessions, setSelectedSessions] = useState([]);
+  const [compareResults, setCompareResults] = useState([]);
+
+  const [showGlance, setShowGlance] = useState(false);
 
   const { busy, run, view } = useAction();
 
@@ -639,86 +1015,62 @@ export default function Exams() {
     });
   }, [sessionDocs, exams, searchQuery]);
 
+  // নির্দিষ্ট শিক্ষাবর্ষের ৩টি ফিক্সড পরীক্ষা সাজিয়ে রিটার্ন করবে
   const getExamsForYear = (yr) => {
     const q = toEn(searchQuery).trim().toLowerCase();
     const list = exams.filter((ex) => ex.session === yr);
-    if (!q) return list;
+
+    const sorted = [...list].sort((a, b) => {
+      const idxA = FIXED_EXAMS.findIndex((f) => a.examKey === f.key || a.name === f.name);
+      const idxB = FIXED_EXAMS.findIndex((f) => b.examKey === f.key || b.name === f.name);
+      const orderA = idxA === -1 ? 99 : idxA;
+      const orderB = idxB === -1 ? 99 : idxB;
+      return orderA - orderB;
+    });
+
+    if (!q) return sorted;
     const yearMatches = toBn(yr).toLowerCase().includes(q) || yr.toLowerCase().includes(q);
-    if (yearMatches) return list;
-    return list.filter((ex) => (ex.name || "").toLowerCase().includes(q));
+    if (yearMatches) return sorted;
+    return sorted.filter((ex) => (ex.name || "").toLowerCase().includes(q));
   };
 
-  const createSession = (e) => {
-    e.preventDefault();
+  // কোনো শিক্ষাবর্ষে ৩টি পরীক্ষা না থাকলে এক ক্লিকে তৈরি করা
+  const ensureThreeFixedExams = (yr) => {
     run(async () => {
-      const year = toEn(newYear).replace(/\//g, "-").trim();
-      if (!year) throw new Error("শিক্ষাবর্ষ লিখুন (যেমন: ১৪৪৭-৪৮)।");
+      const existing = exams.filter((ex) => ex.session === yr);
+      const missing = FIXED_EXAMS.filter(
+        (f) => !existing.some((ex) => ex.examKey === f.key || ex.name === f.name)
+      );
 
-      const exists = sessionDocs.some((s) => s.name === year);
-      if (!exists) {
-        await addDoc(collection(db, "sessions"), {
-          name: year,
-          createdAt: Date.now(),
+      if (missing.length === 0) {
+        throw new Error("এই শিক্ষাবর্ষে ইতিমধ্যে ৩টি পরীক্ষা যুক্ত আছে।");
+      }
+
+      for (const item of missing) {
+        const examSubjects = {};
+        for (const c of classes) {
+          examSubjects[c.id] = getMasterSubjectsForExam({ examKey: item.key }, c);
+        }
+
+        await addDoc(collection(db, "exams"), {
+          name: item.name,
+          examKey: item.key,
+          order: item.order,
+          session: yr,
+          lockedClasses: [],
+          publishedClasses: [],
+          examSubjects,
         });
       }
 
-      setNewYear("");
-      setExpandedYear(year);
-      await loadAll();
-    }, "শিক্ষাবর্ষ তৈরি হয়েছে।");
-  };
-
-  const deleteSession = (sessObj) => {
-    const yrExams = exams.filter((ex) => ex.session === sessObj.name);
-    if (yrExams.length > 0) {
-      alert(
-        `"${toBn(sessObj.name)}" শিক্ষাবর্ষে ${toBn(yrExams.length)}টি পরীক্ষা আছে। আগে সেগুলো ডিলিট করুন।`
-      );
-      return;
-    }
-    if (!confirm(`"${toBn(sessObj.name)}" শিক্ষাবর্ষটি ডিলিট করবেন?`)) return;
-
-    run(async () => {
-      if (sessObj.fromDb && !sessObj.id.startsWith("virtual-")) {
-        await deleteDoc(doc(db, "sessions", sessObj.id));
-      }
-      if (expandedYear === sessObj.name) setExpandedYear("");
-      if (addingForYear === sessObj.name) {
-        setAddingForYear("");
-        setInlineExamName("");
-      }
-      await loadAll();
-    }, "শিক্ষাবর্ষ ডিলিট হয়েছে।");
-  };
-
-  const addInlineExam = (e, yr) => {
-    e.preventDefault();
-    run(async () => {
-      const titleName = inlineExamName.trim();
-      if (!titleName) throw new Error("পরীক্ষার নাম লিখুন।");
-
-      const examSubjects = {};
-      for (const c of classes) {
-        examSubjects[c.id] = (c.subjects || []).map((s) => ({ ...s }));
-      }
-
-      const created = await addDoc(collection(db, "exams"), {
-        name: titleName,
-        session: yr,
-        lockedClasses: [],
-        publishedClasses: [],
-        examSubjects,
-      });
-
-      setInlineExamName("");
-      setAddingForYear("");
       setExpandedYear(yr);
       await loadAll();
-      openExamTab(created.id);
-    }, "পরীক্ষা যুক্ত হয়েছে।");
+    }, "৩টি নির্ধারিত পরীক্ষা সেটআপ সম্পন্ন হয়েছে।");
   };
 
   const openExamTab = (id) => {
+    setShowCompare(false);
+    setShowGlance(false);
     setOpenTabIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
     setActiveExamId(id);
     setPreview(null);
@@ -739,26 +1091,60 @@ export default function Exams() {
     });
   };
 
-  const deleteExamItem = (targetExam) => {
+  // পরীক্ষা ডিলিটের পরিবর্তে পরীক্ষার সব ডেটা ও নম্বর রিসেট
+  const resetExamData = (targetExam) => {
     if (!targetExam) return;
     if (targetExam.publishedClasses?.length > 0) {
-      alert("এই পরীক্ষায় প্রকাশিত ফলাফল আছে। আগে জামাতের প্রকাশ বাতিল করুন, তারপর পরীক্ষা ডিলিট করুন।");
-      return;
-    }
-    if (!confirm(`"${targetExam.name} (${toBn(targetExam.session)})" পরীক্ষাটি স্থায়ীভাবে ডিলিট করবেন?`)) {
+      alert(
+        "এই পরীক্ষায় প্রকাশিত ফলাফল আছে। রিসেট করার আগে সংশ্লিষ্ট জামাতের প্রকাশ বাতিল করুন।"
+      );
       return;
     }
 
+    const ok = confirm(
+      `সতর্কতা: "${targetExam.name} (${toBn(
+        targetExam.session
+      )})" পরীক্ষার সব নম্বর, ফলাফল ও লক স্ট্যাটাস রিসেট হয়ে মুছে যাবে (পরীক্ষাটি তালিকায় থাকবে)। আপনি কি নিশ্চিত?`
+    );
+    if (!ok) return;
+
     run(async () => {
-      await deleteDoc(doc(db, "exams", targetExam.id));
-      setOpenTabIds((prev) => prev.filter((x) => x !== targetExam.id));
-      if (activeExamId === targetExam.id) {
-        setActiveExamId("");
-        setPreview(null);
-        setEditingCls(null);
+      const collectionsToClean = ["marks", "results", "scores"];
+      for (const colName of collectionsToClean) {
+        try {
+          const snap = await getDocs(
+            query(collection(db, colName), where("examId", "==", targetExam.id))
+          );
+          if (!snap.empty) {
+            const batch = writeBatch(db);
+            snap.forEach((d) => batch.delete(d.ref));
+            await batch.commit();
+          }
+        } catch {
+          // কালেকশন না থাকলে বা ইনডেক্স না থাকলে ইগনোর করবে
+        }
       }
+
+      const resetSubjects = {};
+      for (const c of classes) {
+        resetSubjects[c.id] = getMasterSubjectsForExam(targetExam, c);
+      }
+
+      await updateDoc(doc(db, "exams", targetExam.id), {
+        lockedClasses: [],
+        publishedClasses: [],
+        examSubjects: resetSubjects,
+      });
+
+      setAttendanceMap((prev) => {
+        const copy = { ...prev };
+        delete copy[targetExam.id];
+        return copy;
+      });
+      setPreview(null);
+      setEditingCls(null);
       await loadAll();
-    }, "পরীক্ষা ডিলিট হয়েছে।");
+    }, "পরীক্ষার সব ডেটা সফলভাবে রিসেট করা হয়েছে।");
   };
 
   const refreshAttendance = async (targetExam, cls) => {
@@ -853,244 +1239,149 @@ export default function Exams() {
 
   const syncFromMaster = (cls) => {
     if (!currentExam) return;
-    if (!confirm(`"${cls.name}" জামাতের কিতাব মাস্টার তালিকা থেকে সিঙ্ক করবেন?`)) return;
+    if (
+      !confirm(
+        `"${cls.name}" জামাতের কিতাব (${currentExam.name}-এর জন্য নির্বাচিত মাস্টার তালিকা থেকে) সিঙ্ক করবেন?`
+      )
+    )
+      return;
     run(async () => {
+      const masterForThisExam = getMasterSubjectsForExam(currentExam, cls);
       const nextMap = {
         ...(currentExam.examSubjects || {}),
-        [cls.id]: (cls.subjects || []).map((s) => ({ ...s })),
+        [cls.id]: masterForThisExam,
       };
       await updateDoc(doc(db, "exams", currentExam.id), { examSubjects: nextMap });
       if (editingCls?.id === cls.id) {
-        setDraftSubjects((cls.subjects || []).map((s) => ({ ...s })));
+        setDraftSubjects(masterForThisExam);
       }
       await loadAll();
     }, "মাস্টার কিতাব থেকে সিঙ্ক হয়েছে।");
   };
 
+  // তুলনা (Comparison) হিসাব করার ফাংশন
+  const runComparison = () => {
+    run(async () => {
+      const settings = await getSettings();
+      const targetClasses =
+        compareClassId === "all"
+          ? classes
+          : classes.filter((c) => c.id === compareClassId);
+
+      if (compareMode === "exam") {
+        if (selectedExamIds.length < 2) {
+          throw new Error("তুলনা করার জন্য কমপক্ষে ২টি পরীক্ষা নির্বাচন করুন।");
+        }
+
+        const results = [];
+        for (const exId of selectedExamIds) {
+          const ex = exams.find((x) => x.id === exId);
+          if (!ex) continue;
+
+          let allRows = [];
+          for (const cls of targetClasses) {
+            const clsWithSubjects = { ...cls, subjects: getSubjectsForExam(ex, cls) };
+            const data = await loadClassResults(ex, clsWithSubjects, settings);
+            if (Array.isArray(data?.rows)) {
+              allRows = allRows.concat(data.rows);
+            }
+          }
+
+          results.push({
+            id: ex.id,
+            title: `${ex.name} (${toBn(ex.session)})`,
+            subtitle: `${toBn(ex.publishedClasses?.length || 0)}/${toBn(classes.length)} জামাত প্রকাশিত`,
+            stats: buildSummary(allRows),
+          });
+        }
+        setCompareResults(results);
+      } else {
+        if (selectedSessions.length < 2) {
+          throw new Error("তুলনা করার জন্য কমপক্ষে ২টি শিক্ষাবর্ষ নির্বাচন করুন।");
+        }
+
+        const results = [];
+        for (const yr of selectedSessions) {
+          const yrExams = exams.filter((x) => x.session === yr);
+          let allRows = [];
+
+          for (const ex of yrExams) {
+            for (const cls of targetClasses) {
+              const clsWithSubjects = { ...cls, subjects: getSubjectsForExam(ex, cls) };
+              const data = await loadClassResults(ex, clsWithSubjects, settings);
+              if (Array.isArray(data?.rows)) {
+                allRows = allRows.concat(data.rows);
+              }
+            }
+          }
+
+          results.push({
+            id: yr,
+            title: `শিক্ষাবর্ষ ${toBn(yr)}`,
+            subtitle: `মোট পরীক্ষা: ${toBn(yrExams.length)}টি`,
+            stats: buildSummary(allRows),
+          });
+        }
+        setCompareResults(results);
+      }
+    });
+  };
+
+  const toggleExamSelection = (id) => {
+    setSelectedExamIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const toggleSessionSelection = (yr) => {
+    setSelectedSessions((prev) =>
+      prev.includes(yr) ? prev.filter((x) => x !== yr) : [...prev, yr]
+    );
+  };
+
   return (
     <>
-      <h1 className="no-print">শিক্ষাবর্ষ ও পরীক্ষা</h1>
-
-      <form className="card row no-print" onSubmit={createSession}>
-        <label>
-          নতুন শিক্ষাবর্ষ
-          <input
-            value={newYear}
-            onChange={(e) => setNewYear(e.target.value)}
-            placeholder="যেমন: ১৪৪৭-৪৮"
-          />
-        </label>
-        <button type="submit" disabled={busy}>
-          বর্ষ যোগ করুন
-        </button>
-      </form>
-
-      <div className="card no-print">
-        <div className="row" style={{ marginBottom: "12px" }}>
-          <label style={{ flex: 1 }}>
-            খুঁজুন
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="শিক্ষাবর্ষ বা পরীক্ষার নাম লিখে খুঁজুন..."
-            />
-          </label>
-        </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-          {filteredSessions.length === 0 && (
-            <p className="muted">কোনো শিক্ষাবর্ষ পাওয়া যায়নি।</p>
-          )}
-
-          {filteredSessions.map((sessObj) => {
-            const yr = sessObj.name;
-            const yrExams = getExamsForYear(yr);
-            const isExpanded = expandedYear === yr || Boolean(searchQuery.trim());
-            const isAddingHere = addingForYear === yr;
-
-            return (
-              <div
-                key={sessObj.id}
-                style={{
-                  border: "1px solid #cbd5e1",
-                  borderRadius: "8px",
-                  padding: "10px 12px",
-                  backgroundColor: "#fff",
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "8px",
-                  }}
-                >
-                  <div
-                    onClick={() => setExpandedYear(isExpanded && expandedYear === yr ? "" : yr)}
-                    style={{
-                      cursor: "pointer",
-                      fontWeight: 700,
-                      flex: 1,
-                    }}
-                  >
-                    {isExpanded ? "▾" : "▸"} শিক্ষাবর্ষ: {toBn(yr)} ({toBn(yrExams.length)}টি পরীক্ষা)
-                  </div>
-
-                  <div className="row" style={{ gap: "6px" }}>
-                    <button
-                      type="button"
-                      className="secondary"
-                      disabled={busy}
-                      onClick={() => {
-                        setExpandedYear(yr);
-                        setAddingForYear(isAddingHere ? "" : yr);
-                        setInlineExamName("");
-                      }}
-                    >
-                      + পরীক্ষা
-                    </button>
-                    <button
-                      type="button"
-                      className="danger"
-                      disabled={busy}
-                      onClick={() => deleteSession(sessObj)}
-                    >
-                      বর্ষ ডিলিট
-                    </button>
-                  </div>
-                </div>
-
-                {isAddingHere && (
-                  <form
-                    onSubmit={(e) => addInlineExam(e, yr)}
-                    className="row"
-                    style={{
-                      marginTop: "10px",
-                      paddingTop: "10px",
-                      borderTop: "1px dashed #cbd5e1",
-                    }}
-                  >
-                    <input
-                      value={inlineExamName}
-                      onChange={(e) => setInlineExamName(e.target.value)}
-                      placeholder={`${toBn(yr)} বর্ষের পরীক্ষার নাম`}
-                      autoFocus
-                    />
-                    <button type="submit" disabled={busy}>
-                      যোগ করুন
-                    </button>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => {
-                        setAddingForYear("");
-                        setInlineExamName("");
-                      }}
-                    >
-                      বাতিল
-                    </button>
-                  </form>
-                )}
-
-                {isExpanded && (
-                  <div
-                    style={{
-                      marginTop: "10px",
-                      paddingTop: "8px",
-                      borderTop: "1px solid #e2e8f0",
-                      display: "flex",
-                      flexWrap: "wrap",
-                      gap: "8px",
-                    }}
-                  >
-                    {yrExams.length === 0 && (
-                      <span className="muted">এই শিক্ষাবর্ষে এখনো কোনো পরীক্ষা নেই।</span>
-                    )}
-                    {yrExams.map((ex) => {
-                      const isOpen = openTabIds.includes(ex.id);
-                      const isCurrent = activeExamId === ex.id;
-                      return (
-                        <button
-                          key={ex.id}
-                          type="button"
-                          className={isCurrent ? "" : "secondary"}
-                          onClick={() => openExamTab(ex.id)}
-                        >
-                          {ex.name} {isOpen ? "(খোলা)" : ""}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {openTabIds.length > 0 && (
-        <div
-          className="card no-print"
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: "6px",
-            padding: "8px 10px",
-            backgroundColor: "#f1f5f9",
+      <div
+        className="no-print"
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "10px",
+          marginBottom: "12px",
+        }}
+      >
+        <h1 style={{ margin: 0 }}>শিক্ষাবর্ষ ও পরীক্ষা</h1>
+        <button
+          type="button"
+          className={showGlance ? "" : "secondary"}
+          onClick={() => {
+            setShowGlance((prev) => !prev);
+            setShowCompare(false);
+            setPreview(null);
+            setEditingCls(null);
           }}
         >
-          {openTabIds.map((id) => {
-            const tabExam = exams.find((x) => x.id === id);
-            if (!tabExam) return null;
-            const active = activeExamId === id;
+          {showGlance ? "পরীক্ষা তালিকায় ফিরুন" : "এক নজরে ফলাফল / প্রিন্ট"}
+        </button>
+        <button
+          type="button"
+          className={showCompare ? "" : "secondary"}
+          onClick={() => {
+            setShowCompare((prev) => !prev);
+            setShowGlance(false);
+            setPreview(null);
+            setEditingCls(null);
+          }}
+        >
+          {showCompare ? "পরীক্ষা তালিকায় ফিরুন" : "তুলনা (পরীক্ষা ও শিক্ষাবর্ষ)"}
+        </button>
+      </div>
 
-            return (
-              <div
-                key={id}
-                onClick={() => {
-                  setActiveExamId(id);
-                  setPreview(null);
-                  setEditingCls(null);
-                }}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  padding: "6px 12px",
-                  borderRadius: "6px",
-                  cursor: "pointer",
-                  fontWeight: active ? 700 : 500,
-                  backgroundColor: active ? "#0f766e" : "#ffffff",
-                  color: active ? "#ffffff" : "#0f172a",
-                  border: "1px solid #cbd5e1",
-                }}
-              >
-                <span>
-                  {tabExam.name} ({toBn(tabExam.session)})
-                </span>
-                <span
-                  role="button"
-                  title="ট্যাব বন্ধ করুন"
-                  onClick={(e) => closeExamTab(e, id)}
-                  style={{
-                    fontWeight: 700,
-                    padding: "0 4px",
-                    lineHeight: 1,
-                  }}
-                >
-                  ×
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      {currentExam && (
-        <div className="card no-print">
+      {/* তুলনা প্যানেল (পরীক্ষা বনাম পরীক্ষা এবং শিক্ষাবর্ষ বনাম শিক্ষাবর্ষ) */}
+      {showCompare && (
+        <div className="card no-print" style={{ border: "2px solid #0f766e" }}>
           <div
             style={{
               display: "flex",
@@ -1098,186 +1389,705 @@ export default function Exams() {
               alignItems: "center",
               justifyContent: "space-between",
               gap: "10px",
-              marginBottom: "12px",
+              marginBottom: "14px",
             }}
           >
-            <div>
-              <h2 style={{ margin: 0 }}>
-                {currentExam.name} — শিক্ষাবর্ষ {toBn(currentExam.session)}
-              </h2>
+            <h2 style={{ margin: 0 }}>ফলাফল তুলনা কেন্দ্র</h2>
+            <div className="row" style={{ gap: "8px" }}>
+              <button
+                type="button"
+                className={compareMode === "exam" ? "" : "secondary"}
+                onClick={() => {
+                  setCompareMode("exam");
+                  setCompareResults([]);
+                }}
+              >
+                পরীক্ষার তুলনা (১ম / ২য় / বার্ষিক)
+              </button>
+              <button
+                type="button"
+                className={compareMode === "session" ? "" : "secondary"}
+                onClick={() => {
+                  setCompareMode("session");
+                  setCompareResults([]);
+                }}
+              >
+                শিক্ষাবর্ষের তুলনা (এক বর্ষ বনাম আরেক বর্ষ)
+              </button>
             </div>
-            <button
-              type="button"
-              className="danger"
-              disabled={busy}
-              onClick={() => deleteExamItem(currentExam)}
-            >
-              পরীক্ষা ডিলিট
-            </button>
           </div>
 
-          <div className="scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>জামাত</th>
-                  <th>কিতাব</th>
-                  <th>অংশগ্রহণ / শর্ত সংখ্যা</th>
-                  <th>অবস্থা</th>
-                  <th>কাজ</th>
-                </tr>
-              </thead>
-              <tbody>
-                {classes.map((c) => {
-                  const published = currentExam.publishedClasses?.includes(c.id);
-                  const locked = currentExam.lockedClasses?.includes(c.id);
-                  const activeSubjects = getSubjectsForExam(currentExam, c);
-                  const att = attendanceMap[currentExam.id]?.[c.id];
+          <div className="row" style={{ marginBottom: "12px" }}>
+            <label>
+              জামাত নির্বাচন করুন
+              <select
+                value={compareClassId}
+                onChange={(e) => setCompareClassId(e.target.value)}
+              >
+                <option value="all">সব জামাত (সমন্বিত)</option>
+                {classes.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
 
+          {compareMode === "exam" ? (
+            <div style={{ marginBottom: "12px" }}>
+              <div style={{ fontWeight: 600, marginBottom: "6px" }}>
+                যে পরীক্ষাগুলোর মধ্যে তুলনা করতে চান সেগুলো টিক দিন (কমপক্ষে ২টি):
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+                {exams.map((ex) => {
+                  const checked = selectedExamIds.includes(ex.id);
                   return (
-                    <tr key={c.id}>
-                      <td>{c.name}</td>
-                      <td>{toBn(activeSubjects.length)}টি</td>
-                      <td>
-                        {att ? (
-                          <div>
-                            <div>
-                              <strong>অংশগ্রহণ: {toBn(att.participated)}</strong> / {toBn(att.totalStudents)} জন
-                            </div>
-                            <small className="muted">
-                              অসুস্থ/অনুপস্থিত: {toBn(att.sickOrAbsent)} | চলে গেছে: {toBn(att.leftCount)}
-                            </small>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            className="secondary"
-                            disabled={busy}
-                            onClick={() => run(() => refreshAttendance(currentExam, c))}
-                          >
-                            সংখ্যা দেখুন
-                          </button>
-                        )}
+                    <label
+                      key={ex.id}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "6px",
+                        padding: "6px 10px",
+                        border: checked ? "1.5px solid #0f766e" : "1px solid #cbd5e1",
+                        borderRadius: "6px",
+                        backgroundColor: checked ? "#f0fdfa" : "#fff",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleExamSelection(ex.id)}
+                      />
+                      <span>
+                        {ex.name} ({toBn(ex.session)})
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div style={{ marginBottom: "12px" }}>
+              <div style={{ fontWeight: 600, marginBottom: "6px" }}>
+                যে শিক্ষাবর্ষগুলোর মধ্যে তুলনা করতে চান সেগুলো টিক দিন (কমপক্ষে ২টি):
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+                {sessionDocs.map((s) => {
+                  const checked = selectedSessions.includes(s.name);
+                  return (
+                    <label
+                      key={s.id}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "6px",
+                        padding: "6px 10px",
+                        border: checked ? "1.5px solid #0f766e" : "1px solid #cbd5e1",
+                        borderRadius: "6px",
+                        backgroundColor: checked ? "#f0fdfa" : "#fff",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleSessionSelection(s.name)}
+                      />
+                      <span>শিক্ষাবর্ষ: {toBn(s.name)}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <button type="button" disabled={busy} onClick={runComparison}>
+            তুলনা দেখুন
+          </button>
+
+          {compareResults.length > 0 && (
+            <div className="scroll" style={{ marginTop: "16px" }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>বিবরণ</th>
+                    {compareResults.map((item) => (
+                      <th key={item.id}>
+                        <div>{item.title}</div>
+                        <small className="muted" style={{ fontWeight: 400 }}>
+                          {item.subtitle}
+                        </small>
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>
+                      <strong>মোট পরীক্ষার্থী</strong>
+                    </td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>{toBn(item.stats.total)} জন</td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td>অংশগ্রহণকারী</td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>{toBn(item.stats.attended)} জন</td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td>মুমতায</td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>{toBn(item.stats.mumtaz)} জন</td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td>১ম বিভাগ (জায়্যিদ জিদ্দান)</td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>{toBn(item.stats.first)} জন</td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td>২য় বিভাগ (জায়্যিদ)</td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>{toBn(item.stats.second)} জন</td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td>৩য় বিভাগ (মাকবুল)</td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>{toBn(item.stats.third)} জন</td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td>উত্তীর্ণ (মোট পাস)</td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>
+                        <strong>{toBn(item.stats.passed)} জন</strong>
                       </td>
-                      <td>{published ? "প্রকাশিত" : locked ? "লক (প্রকাশ অসম্পূর্ণ)" : "খোলা"}</td>
-                      <td className="row">
-                        <button
-                          type="button"
-                          className="secondary"
-                          disabled={busy || published}
-                          onClick={() => openSubjectEditor(c)}
+                    ))}
+                  </tr>
+                  <tr>
+                    <td>ফেল (রাসিব)</td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>{toBn(item.stats.fail)} জন</td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td>অনুপস্থিত</td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>{toBn(item.stats.absent)} জন</td>
+                    ))}
+                  </tr>
+                  <tr style={{ backgroundColor: "#f0fdfa" }}>
+                    <td>
+                      <strong>পাসের হার</strong>
+                    </td>
+                    {compareResults.map((item) => (
+                      <td key={item.id}>
+                        <strong style={{ color: "#0f766e", fontSize: "15px" }}>
+                          {item.stats.passRate}
+                        </strong>
+                      </td>
+                    ))}
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* মূল শিক্ষাবর্ষ ও পরীক্ষার তালিকা */}
+      {showGlance && (
+        <GlanceReport
+          exams={exams}
+          classes={classes}
+          sessions={sessionDocs}
+          buildSummary={buildSummary}
+          getSubjectsForExam={getSubjectsForExam}
+        />
+      )}
+
+      {!showCompare && !showGlance && (
+        <>
+          <div className="card no-print">
+            <div className="row" style={{ marginBottom: "12px" }}>
+              <label style={{ flex: 1 }}>
+                খুঁজুন
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="শিক্ষাবর্ষ বা পরীক্ষার নাম লিখে খুঁজুন..."
+                />
+              </label>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+              {filteredSessions.length === 0 && (
+                <p className="muted">কোনো শিক্ষাবর্ষ পাওয়া যায়নি।</p>
+              )}
+
+              {filteredSessions.map((sessObj) => {
+                const yr = sessObj.name;
+                const yrExams = getExamsForYear(yr);
+                const isExpanded = expandedYear === yr || Boolean(searchQuery.trim());
+
+                const totalClassesCount = classes.length;
+                const totalPossibleSlots = yrExams.length * totalClassesCount;
+                const publishedSlots = yrExams.reduce(
+                  (acc, ex) => acc + (ex.publishedClasses?.length || 0),
+                  0
+                );
+                const lockedSlots = yrExams.reduce(
+                  (acc, ex) => acc + (ex.lockedClasses?.length || 0),
+                  0
+                );
+                const hasAllThree = yrExams.length >= 3;
+
+                return (
+                  <div
+                    key={sessObj.id}
+                    style={{
+                      border: "1px solid #cbd5e1",
+                      borderRadius: "8px",
+                      padding: "12px",
+                      backgroundColor: "#fff",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "8px",
+                      }}
+                    >
+                      <div
+                        onClick={() =>
+                          setExpandedYear(isExpanded && expandedYear === yr ? "" : yr)
+                        }
+                        style={{
+                          cursor: "pointer",
+                          flex: 1,
+                        }}
+                      >
+                        <div style={{ fontWeight: 700, fontSize: "16px" }}>
+                          {isExpanded ? "▾" : "▸"} শিক্ষাবর্ষ: {toBn(yr)}
+                        </div>
+
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            gap: "8px",
+                            marginTop: "6px",
+                            fontSize: "13px",
+                          }}
                         >
-                          কিতাব
-                        </button>
-                        <button
-                          type="button"
-                          className="secondary"
-                          disabled={busy || published}
-                          onClick={() => syncFromMaster(c)}
-                        >
-                          সিঙ্ক
-                        </button>
+                          <span
+                            style={{
+                              padding: "2px 8px",
+                              borderRadius: "4px",
+                              backgroundColor: "#f1f5f9",
+                              border: "1px solid #cbd5e1",
+                            }}
+                          >
+                            পরীক্ষা: <strong>{toBn(yrExams.length)} / ৩টি</strong>
+                          </span>
+                          <span
+                            style={{
+                              padding: "2px 8px",
+                              borderRadius: "4px",
+                              backgroundColor: "#ecfdf5",
+                              border: "1px solid #a7f3d0",
+                              color: "#065f46",
+                            }}
+                          >
+                            প্রকাশিত জামাত:{" "}
+                            <strong>
+                              {toBn(publishedSlots)} / {toBn(totalPossibleSlots)}
+                            </strong>
+                          </span>
+                          <span
+                            style={{
+                              padding: "2px 8px",
+                              borderRadius: "4px",
+                              backgroundColor: "#fffbeb",
+                              border: "1px solid #fde68a",
+                              color: "#92400e",
+                            }}
+                          >
+                            চলমান/লক: <strong>{toBn(lockedSlots)}</strong>
+                          </span>
+                        </div>
+                      </div>
+
+                      {!hasAllThree && (
                         <button
                           type="button"
                           className="secondary"
                           disabled={busy}
-                          onClick={() => check(c)}
+                          onClick={() => ensureThreeFixedExams(yr)}
                         >
-                          যাচাই
+                          ৩টি পরীক্ষা সেটআপ করুন
                         </button>
-                        {!published && (
-                          <button type="button" disabled={busy} onClick={() => changePublish(c, true)}>
-                            প্রকাশ
-                          </button>
-                        )}
-                        {(published || locked) && (
-                          <button
-                            type="button"
-                            className="danger"
-                            disabled={busy}
-                            onClick={() => changePublish(c, false)}
-                          >
-                            বাতিল
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+                      )}
+                    </div>
 
-      {editingCls && currentExam && (
-        <div className="card no-print">
-          <h3>
-            {currentExam.name} ({toBn(currentExam.session)}) — {editingCls.name} এর কিতাব
-          </h3>
-          {draftSubjects.map((s, i) => (
-            <div className="row" key={s.id}>
-              <label>
-                কিতাব
-                <input value={s.name} onChange={(e) => editDraft(i, "name", e.target.value)} />
-              </label>
-              <label>
-                পূর্ণ
-                <input
-                  className="small"
-                  value={s.full}
-                  onChange={(e) => editDraft(i, "full", e.target.value)}
-                />
-              </label>
-              <label>
-                পাস
-                <input
-                  className="small"
-                  value={s.pass}
-                  onChange={(e) => editDraft(i, "pass", e.target.value)}
-                />
-              </label>
-              <button
-                type="button"
-                className="danger"
-                onClick={() => setDraftSubjects(draftSubjects.filter((_, j) => j !== i))}
-              >
-                বাদ
-              </button>
+                    {isExpanded && (
+                      <div
+                        style={{
+                          marginTop: "12px",
+                          paddingTop: "10px",
+                          borderTop: "1px solid #e2e8f0",
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                          gap: "10px",
+                        }}
+                      >
+                        {yrExams.length === 0 && (
+                          <span className="muted">
+                            এই শিক্ষাবর্ষে এখনো ৩টি পরীক্ষা সেটআপ করা হয়নি।
+                          </span>
+                        )}
+                        {yrExams.map((ex) => {
+                          const isOpen = openTabIds.includes(ex.id);
+                          const isCurrent = activeExamId === ex.id;
+                          const pubCount = ex.publishedClasses?.length || 0;
+
+                          return (
+                            <div
+                              key={ex.id}
+                              onClick={() => openExamTab(ex.id)}
+                              style={{
+                                padding: "10px 12px",
+                                borderRadius: "6px",
+                                cursor: "pointer",
+                                border: isCurrent
+                                  ? "2px solid #0f766e"
+                                  : "1px solid #cbd5e1",
+                                backgroundColor: isCurrent ? "#f0fdfa" : "#f8fafc",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  alignItems: "center",
+                                  fontWeight: 700,
+                                }}
+                              >
+                                <span>{ex.name}</span>
+                                {isOpen && (
+                                  <small style={{ color: "#0f766e" }}>(খোলা)</small>
+                                )}
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: "12.5px",
+                                  color: "#475569",
+                                  marginTop: "4px",
+                                }}
+                              >
+                                প্রকাশিত: {toBn(pubCount)} / {toBn(classes.length)} জামাত
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-          ))}
-          <p className="row">
-            <button
-              type="button"
-              className="secondary"
-              onClick={() =>
-                setDraftSubjects([
-                  ...draftSubjects,
-                  { id: Math.random().toString(36).slice(2, 10), name: "", full: 100, pass: 35 },
-                ])
-              }
+          </div>
+
+          {openTabIds.length > 0 && (
+            <div
+              className="card no-print"
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "6px",
+                padding: "8px 10px",
+                backgroundColor: "#f1f5f9",
+              }}
             >
-              + কিতাব
-            </button>
-            <button type="button" disabled={busy} onClick={saveExamSubjects}>
-              সংরক্ষণ
-            </button>
-            <button type="button" className="secondary" onClick={() => setEditingCls(null)}>
-              বাতিল
-            </button>
-          </p>
-        </div>
+              {openTabIds.map((id) => {
+                const tabExam = exams.find((x) => x.id === id);
+                if (!tabExam) return null;
+                const active = activeExamId === id;
+
+                return (
+                  <div
+                    key={id}
+                    onClick={() => {
+                      setActiveExamId(id);
+                      setPreview(null);
+                      setEditingCls(null);
+                    }}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      padding: "6px 12px",
+                      borderRadius: "6px",
+                      cursor: "pointer",
+                      fontWeight: active ? 700 : 500,
+                      backgroundColor: active ? "#0f766e" : "#ffffff",
+                      color: active ? "#ffffff" : "#0f172a",
+                      border: "1px solid #cbd5e1",
+                    }}
+                  >
+                    <span>
+                      {tabExam.name} ({toBn(tabExam.session)})
+                    </span>
+                    <span
+                      role="button"
+                      title="ট্যাব বন্ধ করুন"
+                      onClick={(e) => closeExamTab(e, id)}
+                      style={{
+                        fontWeight: 700,
+                        padding: "0 4px",
+                        lineHeight: 1,
+                      }}
+                    >
+                      ×
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {currentExam && (
+            <div className="card no-print">
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "10px",
+                  marginBottom: "12px",
+                }}
+              >
+                <div>
+                  <h2 style={{ margin: 0 }}>
+                    {currentExam.name} — শিক্ষাবর্ষ {toBn(currentExam.session)}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={busy}
+                  onClick={() => resetExamData(currentExam)}
+                >
+                  পরীক্ষার ডেটা রিসেট
+                </button>
+              </div>
+
+              <div className="scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>জামাত</th>
+                      <th>কিতাব</th>
+                      <th>অংশগ্রহণ / শর্ত সংখ্যা</th>
+                      <th>অবস্থা</th>
+                      <th>কাজ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {classes.map((c) => {
+                      const published = currentExam.publishedClasses?.includes(c.id);
+                      const locked = currentExam.lockedClasses?.includes(c.id);
+                      const activeSubjects = getSubjectsForExam(currentExam, c);
+                      const att = attendanceMap[currentExam.id]?.[c.id];
+
+                      return (
+                        <tr key={c.id}>
+                          <td>{c.name}</td>
+                          <td>{toBn(activeSubjects.length)}টি</td>
+                          <td>
+                            {att ? (
+                              <div>
+                                <div>
+                                  <strong>অংশগ্রহণ: {toBn(att.participated)}</strong> /{" "}
+                                  {toBn(att.totalStudents)} জন
+                                </div>
+                                <small className="muted">
+                                  অসুস্থ/অনুপস্থিত: {toBn(att.sickOrAbsent)} | চলে গেছে:{" "}
+                                  {toBn(att.leftCount)}
+                                </small>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                className="secondary"
+                                disabled={busy}
+                                onClick={() => run(() => refreshAttendance(currentExam, c))}
+                              >
+                                সংখ্যা দেখুন
+                              </button>
+                            )}
+                          </td>
+                          <td>
+                            {published
+                              ? "প্রকাশিত"
+                              : locked
+                              ? "লক (প্রকাশ অসম্পূর্ণ)"
+                              : "খোলা"}
+                          </td>
+                          <td className="row">
+                            <button
+                              type="button"
+                              className="secondary"
+                              disabled={busy || published}
+                              onClick={() => openSubjectEditor(c)}
+                            >
+                              কিতাব
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary"
+                              disabled={busy || published}
+                              onClick={() => syncFromMaster(c)}
+                            >
+                              সিঙ্ক
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary"
+                              disabled={busy}
+                              onClick={() => check(c)}
+                            >
+                              যাচাই
+                            </button>
+                            {!published && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => changePublish(c, true)}
+                              >
+                                প্রকাশ
+                              </button>
+                            )}
+                            {(published || locked) && (
+                              <button
+                                type="button"
+                                className="danger"
+                                disabled={busy}
+                                onClick={() => changePublish(c, false)}
+                              >
+                                বাতিল
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {editingCls && currentExam && (
+            <div className="card no-print">
+              <h3>
+                {currentExam.name} ({toBn(currentExam.session)}) — {editingCls.name} এর কিতাব
+              </h3>
+              {draftSubjects.map((s, i) => (
+                <div className="row" key={s.id}>
+                  <label>
+                    কিতাব
+                    <input
+                      value={s.name}
+                      onChange={(e) => editDraft(i, "name", e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    পূর্ণ
+                    <input
+                      className="small"
+                      value={s.full}
+                      onChange={(e) => editDraft(i, "full", e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    পাস
+                    <input
+                      className="small"
+                      value={s.pass}
+                      onChange={(e) => editDraft(i, "pass", e.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() =>
+                      setDraftSubjects(draftSubjects.filter((_, j) => j !== i))
+                    }
+                  >
+                    বাদ
+                  </button>
+                </div>
+              ))}
+              <p className="row">
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() =>
+                    setDraftSubjects([
+                      ...draftSubjects,
+                      {
+                        id: Math.random().toString(36).slice(2, 10),
+                        name: "",
+                        full: 100,
+                        pass: 35,
+                      },
+                    ])
+                  }
+                >
+                  + কিতাব
+                </button>
+                <button type="button" disabled={busy} onClick={saveExamSubjects}>
+                  সংরক্ষণ
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setEditingCls(null)}
+                >
+                  বাতিল
+                </button>
+              </p>
+            </div>
+          )}
+        </>
       )}
 
       {view}
 
-      {preview && currentExam && (
+      {preview && currentExam && !showCompare && !showGlance && (
         <>
           <div className="row no-print">
             <button type="button" onClick={() => window.print()}>
               প্রিন্ট / PDF
             </button>
-            <button type="button" className="secondary" onClick={() => setAllSheets(!allSheets)}>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => setAllSheets(!allSheets)}
+            >
               {allSheets ? "ফলাফল শিট দেখুন" : "সব মার্কশিট দেখুন"}
             </button>
           </div>
