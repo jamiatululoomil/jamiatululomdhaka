@@ -736,7 +736,10 @@ function AdminMarks() {
 
     (async () => {
       try {
-        const list = await getEnrollments(currentExam.session, currentClass.id);
+        const rawList = await getEnrollments(currentExam.session, currentClass.id);
+        const list = rawList.filter(
+          (st) => !Array.isArray(st.excludedExams) || !st.excludedExams.includes(currentExam.id)
+        );
         const validStudentIds = new Set(list.map((st) => st.studentId));
         const subjList = getSubjectsForExam(currentExam, currentClass);
 
