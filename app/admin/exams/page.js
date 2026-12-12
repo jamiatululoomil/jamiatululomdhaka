@@ -16,7 +16,6 @@ import {
 import { db } from "@/lib/firebase";
 import {
   getClasses,
-  getEnrollments,
   getExams,
   getSettings,
   loadClassResults,
@@ -86,59 +85,6 @@ function isAbsentRow(r) {
   if (r?.isAbsent) return true;
   const lines = Array.isArray(r.lines) ? r.lines : [];
   return lines.length > 0 && lines.every((l) => isAbsentScore(l.score));
-}
-
-function summarizeAttendance(data, enrollments, cls) {
-  const rows = Array.isArray(data?.rows) ? data.rows : [];
-  const totalStudents = rows.length;
-
-  const enrollByStudentId = new Map(
-    (enrollments || []).map((st) => [st.studentId, st])
-  );
-
-  let nonParticipants = 0;
-  let sickOrAbsent = 0;
-  let leftCount = 0;
-
-  for (const r of rows) {
-    const st = enrollByStudentId.get(r.studentId) || {};
-    const status = String(st.status || st.state || r.status || "").toLowerCase();
-
-    const isLeft =
-      Boolean(st.left) ||
-      Boolean(st.isLeft) ||
-      ["left", "inactive", "dropped", "chole_geche", "বাদ"].includes(status);
-
-    const isSick =
-      Boolean(st.sick) ||
-      Boolean(st.isSick) ||
-      ["sick", "ill", "অসুস্থ"].includes(status);
-
-    const lines = Array.isArray(r.lines) ? r.lines : [];
-    const hasAnyScore = lines.some(
-      (l) => typeof l.score === "number" && !Number.isNaN(l.score)
-    );
-    const allAbsent = lines.length > 0 && lines.every((l) => isAbsentScore(l.score));
-
-    if (isLeft) {
-      leftCount += 1;
-      nonParticipants += 1;
-    } else if (isSick || (allAbsent && !hasAnyScore)) {
-      sickOrAbsent += 1;
-      nonParticipants += 1;
-    } else if (!hasAnyScore && lines.length > 0) {
-      nonParticipants += 1;
-    }
-  }
-
-  const participated = Math.max(0, totalStudents - nonParticipants);
-  return {
-    totalStudents,
-    participated,
-    sickOrAbsent,
-    leftCount,
-    subjectCount: getSubjectsForExam(data?.exam || {}, cls).length,
-  };
 }
 
 function formatNum(val, decimals = 2) {
@@ -1060,8 +1006,6 @@ export default function Exams() {
   const [openTabIds, setOpenTabIds] = useState([]);
   const [activeExamId, setActiveExamId] = useState("");
 
-  const [attendanceMap, setAttendanceMap] = useState({});
-
   const [preview, setPreview] = useState(null);
   const [allSheets, setAllSheets] = useState(false);
   const [editingCls, setEditingCls] = useState(null);
@@ -1297,36 +1241,10 @@ export default function Exams() {
         examSubjects: resetSubjects,
       });
 
-      setAttendanceMap((prev) => {
-        const copy = { ...prev };
-        delete copy[targetExam.id];
-        return copy;
-      });
       setPreview(null);
       setEditingCls(null);
       await loadAll();
     }, "পরীক্ষার সব ডেটা সফলভাবে রিসেট করা হয়েছে।");
-  };
-
-  const refreshAttendance = async (targetExam, cls) => {
-    const settings = await getSettings();
-    const effectiveSubjects = getSubjectsForExam(targetExam, cls);
-    const clsWithSubjects = { ...cls, subjects: effectiveSubjects };
-    const [data, enrollments] = await Promise.all([
-      loadClassResults(targetExam, clsWithSubjects, settings),
-      getEnrollments(targetExam.session, cls.id),
-    ]);
-    const summary = summarizeAttendance({ ...data, exam: targetExam }, enrollments, cls);
-
-    setAttendanceMap((prev) => ({
-      ...prev,
-      [targetExam.id]: {
-        ...(prev[targetExam.id] || {}),
-        [cls.id]: summary,
-      },
-    }));
-
-    return { settings, clsWithSubjects, data, summary };
   };
 
   const check = (cls) => {
@@ -1334,7 +1252,10 @@ export default function Exams() {
     run(async () => {
       setPreview(null);
       setEditingCls(null);
-      const { settings, clsWithSubjects, data } = await refreshAttendance(currentExam, cls);
+      const settings = await getSettings();
+      const effectiveSubjects = getSubjectsForExam(currentExam, cls);
+      const clsWithSubjects = { ...cls, subjects: effectiveSubjects };
+      const data = await loadClassResults(currentExam, clsWithSubjects, settings);
       if (data?.noStudents) {
         throw new Error("এই শিক্ষাবর্ষে এই জামাতে কোনো ছাত্র নেই।");
       }
@@ -2195,7 +2116,6 @@ export default function Exams() {
                     <tr>
                       <th>জামাত</th>
                       <th>কিতাব</th>
-                      <th>অংশগ্রহণ / শর্ত সংখ্যা</th>
                       <th>অবস্থা</th>
                       <th>কাজ</th>
                     </tr>
@@ -2206,7 +2126,6 @@ export default function Exams() {
                       const published = currentExam.publishedClasses?.includes(c.id);
                       const locked = currentExam.lockedClasses?.includes(c.id);
                       const activeSubjects = getSubjectsForExam(currentExam, c);
-                      const att = attendanceMap[currentExam.id]?.[c.id];
 
                       return (
                         <tr
@@ -2227,31 +2146,6 @@ export default function Exams() {
                             )}
                           </td>
                           <td>{excluded ? "—" : `${toBn(activeSubjects.length)}টি`}</td>
-                          <td>
-                            {excluded ? (
-                              <span className="muted">বাদ রাখা হয়েছে</span>
-                            ) : att ? (
-                              <div>
-                                <div>
-                                  <strong>অংশগ্রহণ: {toBn(att.participated)}</strong> /{" "}
-                                  {toBn(att.totalStudents)} জন
-                                </div>
-                                <small className="muted">
-                                  অসুস্থ/অনুপস্থিত: {toBn(att.sickOrAbsent)} | চলে গেছে:{" "}
-                                  {toBn(att.leftCount)}
-                                </small>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                className="secondary"
-                                disabled={busy}
-                                onClick={() => run(() => refreshAttendance(currentExam, c))}
-                              >
-                                সংখ্যা দেখুন
-                              </button>
-                            )}
-                          </td>
                           <td>
                             {excluded
                               ? "বাদ"

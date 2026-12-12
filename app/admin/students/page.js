@@ -1,6 +1,8 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
 import {
+  arrayRemove,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -10,22 +12,19 @@ import {
   query,
   setDoc,
   updateDoc,
+  where,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { getClasses, getEnrollments, inBatches } from "@/lib/data";
 import { parseStudentRows, toBn, toEn } from "@/lib/result.mjs";
 import { Select, useAction } from "@/components/ui";
 
-const STATUS_OPTIONS = [
-  { value: "active", label: "সক্রিয়" },
-  { value: "sick", label: "অসুস্থ" },
-  { value: "left", label: "চলে গেছে" },
-];
+const EXAM_ORDER = ["১ম সাময়িক পরীক্ষা", "২য় সাময়িক পরীক্ষা", "বার্ষিক পরীক্ষা"];
 
-function statusLabel(st) {
-  if (st === "sick") return "অসুস্থ";
-  if (st === "left") return "চলে গেছে";
-  return "সক্রিয়";
+function examRank(ex) {
+  if (typeof ex.order === "number") return ex.order;
+  const idx = EXAM_ORDER.indexOf(ex.name);
+  return idx === -1 ? 99 : idx;
 }
 
 // বর্ষ + দাখিলা মিলিয়ে অনন্য কি তৈরি (প্রতি বছর নতুন দাখিলা হিসেবে আলাদা থাকবে)
@@ -99,10 +98,10 @@ export default function Students() {
   const [expandedYear, setExpandedYear] = useState("");
   const [classId, setClassId] = useState("");
   const [list, setList] = useState(null);
+  const [yearExams, setYearExams] = useState([]);
 
-  // সার্চ ও কপি ফিডব্যাক
+  // সার্চ স্টেট
   const [search, setSearch] = useState("");
-  const [copied, setCopied] = useState(false);
 
   // জামাতের অধীনে "ছাত্র যোগ করুন" পপ-আপ স্টেট
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -114,7 +113,6 @@ export default function Students() {
     name: "",
     father: "",
     dob: "",
-    status: "active",
   });
 
   // এক্সেল পপ-আপ মোডাল স্টেট (excelMode: "by_class" | "with_class_name")
@@ -142,7 +140,6 @@ export default function Students() {
     name: "",
     father: "",
     dob: "",
-    status: "active",
   });
 
   const { busy, run, view } = useAction();
@@ -213,14 +210,9 @@ export default function Students() {
       ...r,
       dakhila: toEn(String(r.dakhila || r.studentId || "")).trim(),
       dob: r.dob || "",
-      status: r.status || "active",
     }));
     setPromoCandidates(mapped);
-    // ডিফল্টভাবে 'left' ছাড়া বাকি ছাত্রদের সিলেক্ট রাখা
-    const initialSelected = new Set(
-      mapped.filter((m) => m.status !== "left").map((m) => m.id)
-    );
-    setSelectedPromoKeys(initialSelected);
+    setSelectedPromoKeys(new Set(mapped.map((m) => m.id)));
   };
 
   const openPromoModal = () => {
@@ -328,7 +320,7 @@ export default function Students() {
             name: st.name || "",
             father: st.father || "",
             dob: dobVal,
-            status: "active",
+            excludedExams: [],
             promotedFromSession: cleanFromYr,
             promotedFromClassId: fromClassId,
           },
@@ -372,15 +364,47 @@ export default function Students() {
     if (!targetYear || !targetClassId) {
       throw new Error("শিক্ষাবর্ষ ও জামাত নির্বাচন করুন।");
     }
-    const rows = await getEnrollments(targetYear, targetClassId);
+    const [rows, examSnap] = await Promise.all([
+      getEnrollments(targetYear, targetClassId),
+      getDocs(query(collection(db, "exams"), where("session", "==", targetYear))),
+    ]);
+
+    const examsList = examSnap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => examRank(a) - examRank(b));
+
+    setYearExams(examsList);
     setList(
       rows.map((r) => ({
         ...r,
         dakhila: r.dakhila || r.studentId || "",
         dob: r.dob || "",
-        status: r.status || "active",
+        excludedExams: Array.isArray(r.excludedExams) ? r.excludedExams : [],
       }))
     );
+  };
+
+  // নির্দিষ্ট পরীক্ষার চেকবক্স টগল করা (আনচেক করলে ওই পরীক্ষার কোনো পেজে ছাত্রটি যাবে না)
+  const toggleExamInclusion = (student, examId, isChecked) => {
+    // অপটিমিস্টিক UI আপডেট
+    setList((prev) =>
+      (prev || []).map((item) => {
+        if (item.id !== student.id) return item;
+        const currentExcluded = new Set(item.excludedExams || []);
+        if (isChecked) {
+          currentExcluded.delete(examId);
+        } else {
+          currentExcluded.add(examId);
+        }
+        return { ...item, excludedExams: [...currentExcluded] };
+      })
+    );
+
+    run(async () => {
+      await updateDoc(doc(db, "enrollments", student.id), {
+        excludedExams: isChecked ? arrayRemove(examId) : arrayUnion(examId),
+      });
+    });
   };
 
   // পপ-আপ থেকে নতুন ছাত্র যোগ করা ("দাখিলা" + বর্ষ যুক্ত)
@@ -398,7 +422,6 @@ export default function Students() {
       const nameVal = single.name.trim();
       const fatherVal = single.father.trim();
       const dobVal = toEn(single.dob).trim();
-      const stVal = single.status || "active";
 
       if (!dakhilaCode) throw new Error("দাখিলা নম্বর দিন।");
       if (!rollNum || rollNum <= 0) throw new Error("সঠিক রোল নম্বর দিন।");
@@ -449,7 +472,7 @@ export default function Students() {
         name: nameVal,
         father: fatherVal,
         dob: dobVal,
-        status: stVal,
+        excludedExams: [],
       });
 
       setSingle({
@@ -458,7 +481,6 @@ export default function Students() {
         name: "",
         father: "",
         dob: "",
-        status: "active",
       });
       setAddModalOpen(false);
       setSession(targetYr);
@@ -600,7 +622,7 @@ export default function Students() {
               name: r.name,
               father: r.father,
               dob: dobVal,
-              status: "active",
+              excludedExams: [],
             },
           ],
         ];
@@ -630,7 +652,6 @@ export default function Students() {
       name: s.name || "",
       father: s.father || "",
       dob: s.dob || "",
-      status: s.status || "active",
     });
   };
 
@@ -641,7 +662,6 @@ export default function Students() {
       const nameVal = editForm.name.trim();
       const fatherVal = editForm.father.trim();
       const dobVal = toEn(editForm.dob).trim();
-      const stVal = editForm.status || "active";
 
       if (!rollNum || rollNum <= 0) throw new Error("সঠিক রোল নম্বর দিন।");
       if (!nameVal) throw new Error("ছাত্রের নাম দিন।");
@@ -658,7 +678,6 @@ export default function Students() {
         name: nameVal,
         father: fatherVal,
         dob: dobVal,
-        status: stVal,
       });
 
       await setDoc(
@@ -670,13 +689,6 @@ export default function Students() {
       setEditingId(null);
       await load();
     }, "তথ্য আপডেট হয়েছে।");
-
-  // স্ট্যাটাস বদলানো
-  const changeStatus = (s, nextStatus) =>
-    run(async () => {
-      await updateDoc(doc(db, "enrollments", s.id), { status: nextStatus });
-      await load();
-    }, `অবস্থা "${statusLabel(nextStatus)}" করা হয়েছে।`);
 
   // ছাত্র বাদ দেওয়া
   const remove = (s) =>
@@ -714,31 +726,6 @@ export default function Students() {
       );
     });
   }, [list, search]);
-
-  // Excel-এ কপি করার জন্য
-  const copyForExcel = async () => {
-    if (!list || !list.length) return;
-    const tsv = list
-      .map((s) =>
-        [
-          s.dakhila || s.studentId || "",
-          s.roll || "",
-          s.name || "",
-          s.father || "",
-          s.dob || "",
-          statusLabel(s.status),
-        ].join("\t")
-      )
-      .join("\n");
-
-    try {
-      await navigator.clipboard.writeText(tsv);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      alert("ক্লিপবোর্ডে কপি করা যায়নি।");
-    }
-  };
 
   const modalClassName = classes.find((c) => c.id === modalClassId)?.name || "";
   const excelTargetClassName = classes.find((c) => c.id === excelClassId)?.name || "";
@@ -921,12 +908,19 @@ export default function Students() {
               justifyContent: "space-between",
               alignItems: "center",
               marginBottom: "10px",
+              flexWrap: "wrap",
+              gap: "8px",
             }}
           >
-            <h2 style={{ margin: 0 }}>
-              মোট {toBn(list.length)} জন{" "}
-              {search.trim() ? `(দেখানো হচ্ছে ${toBn(filteredList.length)} জন)` : ""}
-            </h2>
+            <div>
+              <h2 style={{ margin: 0 }}>
+                মোট {toBn(list.length)} জন{" "}
+                {search.trim() ? `(দেখানো হচ্ছে ${toBn(filteredList.length)} জন)` : ""}
+              </h2>
+              <small className="muted">
+                যে পরীক্ষার চেকবক্স আনচেক করা থাকবে, ওই পরীক্ষার কোনো পেজে সেই ছাত্র যাবে না।
+              </small>
+            </div>
 
             <div className="row no-print" style={{ gap: "8px" }}>
               <input
@@ -935,9 +929,6 @@ export default function Students() {
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="দাখিলা, রোল বা নাম খুঁজুন..."
               />
-              <button type="button" className="secondary" onClick={copyForExcel}>
-                {copied ? "কপি হয়েছে ✓" : "Excel-এ কপি"}
-              </button>
             </div>
           </div>
 
@@ -949,7 +940,11 @@ export default function Students() {
                 <th>নাম</th>
                 <th>পিতা</th>
                 <th>জন্মতারিখ</th>
-                <th>অবস্থা</th>
+                {yearExams.map((ex) => (
+                  <th key={ex.id} style={{ textAlign: "center" }}>
+                    {ex.name}
+                  </th>
+                ))}
                 <th className="no-print">কাজ</th>
               </tr>
             </thead>
@@ -957,6 +952,8 @@ export default function Students() {
               {filteredList.map((s) => {
                 const isEditing = editingId === s.id;
                 const dakhilaDisplay = s.dakhila || s.studentId || "";
+                const excludedSet = new Set(s.excludedExams || []);
+
                 return (
                   <tr key={s.id}>
                     <td>
@@ -1004,26 +1001,26 @@ export default function Students() {
                         "—"
                       )}
                     </td>
-                    <td>
-                      <select
-                        value={isEditing ? editForm.status : s.status || "active"}
-                        disabled={busy}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (isEditing) {
-                            setEditForm({ ...editForm, status: val });
-                          } else {
-                            changeStatus(s, val);
-                          }
-                        }}
-                      >
-                        {STATUS_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </td>
+                    {yearExams.map((ex) => {
+                      const isIncluded = !excludedSet.has(ex.id);
+                      return (
+                        <td key={ex.id} style={{ textAlign: "center" }}>
+                          <input
+                            type="checkbox"
+                            checked={isIncluded}
+                            disabled={busy}
+                            title={
+                              isIncluded
+                                ? `${ex.name}-এ অন্তর্ভুক্ত আছে (বাদ দিতে আনচেক করুন)`
+                                : `${ex.name} থেকে বাদ রাখা হয়েছে (যুক্ত করতে চেক করুন)`
+                            }
+                            onChange={(e) =>
+                              toggleExamInclusion(s, ex.id, e.target.checked)
+                            }
+                          />
+                        </td>
+                      );
+                    })}
                     <td className="row no-print">
                       {isEditing ? (
                         <>
@@ -1218,7 +1215,6 @@ export default function Students() {
                       <strong>{st.name}</strong> (দাখিলা: {toBn(st.dakhila || st.studentId)}, রোল:{" "}
                       {toBn(st.roll)})
                     </span>
-                    <span className="muted">{statusLabel(st.status)}</span>
                   </label>
                 ))
               )}
@@ -1341,19 +1337,6 @@ export default function Students() {
                   value={single.dob}
                   onChange={(e) => setSingle({ ...single, dob: e.target.value })}
                 />
-              </label>
-              <label>
-                অবস্থা
-                <select
-                  value={single.status}
-                  onChange={(e) => setSingle({ ...single, status: e.target.value })}
-                >
-                  {STATUS_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
               </label>
             </div>
 
