@@ -1,12 +1,12 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { doc, getDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { getClasses, getEnrollments, getExams, marksId, saveMarks } from "@/lib/data";
 import { ABSENT, parseScore, toBn, toEn } from "@/lib/result.mjs";
 import { Guard, useAuth } from "@/components/auth";
-import { Select, useAction } from "@/components/ui";
-
+import { useAction } from "@/components/ui";
+import { TeacherPanelShell } from "@/components/teacher-panel";
 function getSubjectsForExam(exam, cls) {
   const custom = exam?.examSubjects?.[cls?.id];
   return Array.isArray(custom) && custom.length > 0 ? custom : cls?.subjects || [];
@@ -23,11 +23,11 @@ function buildPrefilledPrompt({ exam, cls, subject, students }) {
     )}, পূর্ণ নম্বর: ${toBn(subject.full)}) পরীক্ষার খাতা/নম্বর শীটের ছবি দিচ্ছি।`,
     "",
     "গুরুত্বপূর্ণ নির্দেশনা:",
-    "১. সরাসরি .txt ফাইলের কন্টেন্ট তৈরি করার আগে আমাকে একবার নিশ্চিত হয়ে নাও (যতজন ছাত্রের নম্বর পড়া গেছে, অনুপস্থিত থাকলে 'অ', এবং কোনো অস্পষ্টতা আছে কি না তা জানিয়ে কনফার্মেশন চাইবে)।",
-    "২. যেসব ছাত্রের নম্বর পড়া নিয়ে কোনো সন্দেহ, অস্পষ্ট লেখা, কাটাকাটি বা অনিশ্চয়তা আছে, তাদের নাম, রোল ও সম্ভাব্য নম্বর আলাদা একটি 'সন্দেহজনক তালিকা' সেকশনে স্পষ্টভাবে উল্লেখ করবে।",
-    "৩. কনফার্ম হওয়ার পর চূড়ান্ত .txt কন্টেন্টে প্রতিটি লাইন নিচের ফরম্যাটে দেবে:",
+    "১. সরাসরি .txt ফাইলের কন্টেন্ট তৈরি করার আগে আমাকে একবার নিশ্চিত হয়ে নাও (যতজন ছাত্রের নম্বর পড়া গেছে, অনুপস্থিত থাকলে 'অ', এবং কোনো অস্পষ্টতা আছে কি না তা জানিয়ে কনফার্মেশন চাইবে)।",
+    "২. যেসব ছাত্রের নম্বর পড়া নিয়ে কোনো সন্দেহ, অস্পষ্ট লেখা, কাটাকাটি বা অনিশ্চয়তা আছে, তাদের নাম, রোল ও সম্ভাব্য নম্বর আলাদা একটি 'সন্দেহজনক তালিকা' সেকশনে স্পষ্টভাবে উল্লেখ করবে।",
+    "৩. কনফার্ম হওয়ার পর চূড়ান্ত .txt কন্টেন্টে প্রতিটি লাইন নিচের ফরম্যাটে দেবে:",
     "রোল | নাম | নম্বর",
-    "(অনুপস্থিত হলে নম্বর এর জায়গায় 'অ' লিখবে)",
+    "(অনুপস্থিত হলে নম্বর এর জায়গায় 'অ' লিখবে)",
     "",
     "ছাত্রদের তালিকা:",
     studentLines || "কোনো ছাত্র তালিকাভুক্ত নেই।",
@@ -66,7 +66,7 @@ function parseAiTxtOutput(rawText, students, maxScore) {
     }
 
     if (inSuspectBlock) {
-      if (/^#+\s/.test(line) || line.includes("চূড়ান্ত")) {
+      if (/^#+\s/.test(line) || line.includes("চূড়ান্ত")) {
         inSuspectBlock = false;
         dataLines.push(line);
       } else {
@@ -168,100 +168,70 @@ function parseAiTxtOutput(rawText, students, maxScore) {
   };
 }
 
-function parseExcelRollMarks(rawText, students, maxScore) {
-  const text = String(rawText || "").trim();
-  if (!text) {
-    return {
-      scoresMap: {},
-      matchedCount: 0,
-      warnings: [],
-    };
-  }
-
+function parseExcelOrCsvRows(rows2D, students, maxScore) {
   const byRoll = new Map();
+  const byName = new Map();
   for (const s of students || []) {
     const rollEn = String(toEn(s.roll ?? "")).trim();
     if (rollEn) byRoll.set(rollEn, s);
+    const normName = String(s.name || "").trim().toLowerCase();
+    if (normName) byName.set(normName, s);
   }
 
   const scoresMap = {};
   const warnings = [];
   let matchedCount = 0;
 
-  const lines = text.split(/\r?\n/);
+  for (const row of rows2D) {
+    if (!Array.isArray(row) || row.length === 0) continue;
+    const cells = row.map((c) => String(c ?? "").trim());
+    if (cells.every((c) => !c)) continue;
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) continue;
-
-    // সম্ভাব্য হেডার লাইন বাদ দিন
-    const lowerLine = line.toLowerCase();
+    // হেডার সারি এড়ানো
+    const firstLower = cells[0].toLowerCase();
     if (
-      (lowerLine.includes("roll") || line.includes("রোল")) &&
-      (lowerLine.includes("mark") ||
-        lowerLine.includes("score") ||
-        line.includes("নম্বর") ||
-        line.includes("মার্ক"))
+      firstLower === "roll" ||
+      cells[0].includes("রোল") ||
+      firstLower === "studentid"
     ) {
       continue;
     }
 
-    let rollPart = "";
-    let markPart = "";
+    const rollCandidate = toEn(cells[0] || "").replace(/[^0-9]/g, "");
+    const nameCandidate = (cells[1] || "").toLowerCase();
+    // সাধারণত কলাম ৩ (ইন্ডেক্স ২) বা শেষ কলামে নম্বর থাকে
+    const scoreRaw =
+      cells.length >= 3 ? cells[2] : cells.length === 2 ? cells[1] : "";
 
-    // Excel থেকে কপি করলে সাধারণত Tab (\t) দিয়ে কলাম আলাদা থাকে; এছাড়া |, :, ;, , অথবা স্পেস সমর্থন করা হয়েছে
-    if (line.includes("\t")) {
-      const cols = line.split("\t").map((c) => c.trim()).filter(Boolean);
-      rollPart = cols[0] || "";
-      markPart = cols[1] || "";
-    } else if (/[|,:;]/.test(line)) {
-      const cols = line.split(/[|,:;]/).map((c) => c.trim()).filter(Boolean);
-      rollPart = cols[0] || "";
-      markPart = cols[1] || "";
-    } else {
-      const tokens = line.split(/\s+/).filter(Boolean);
-      if (tokens.length >= 2) {
-        rollPart = tokens[0];
-        markPart = tokens.slice(1).join(" ");
-      }
+    let matchedStudent = null;
+    if (rollCandidate && byRoll.has(rollCandidate)) {
+      matchedStudent = byRoll.get(rollCandidate);
+    } else if (nameCandidate && byName.has(nameCandidate)) {
+      matchedStudent = byName.get(nameCandidate);
     }
 
-    const rollEn = String(toEn(rollPart)).replace(/[^0-9]/g, "");
-    if (!rollEn) {
-      warnings.push(`রোল নম্বর বোঝা যায়নি: "${line}"`);
+    if (!matchedStudent) {
+      warnings.push(`মেলেনি: "${cells.join(" | ")}"`);
       continue;
     }
 
-    const student = byRoll.get(rollEn);
-    if (!student) {
-      warnings.push(`রোল ${toBn(rollEn)}-এর কোনো ছাত্র এই জামাতে পাওয়া যায়নি।`);
-      continue;
-    }
+    if (scoreRaw === "") continue;
 
-    if (!markPart) {
-      warnings.push(`${student.name} (রোল ${toBn(student.roll)})-এর নম্বর খালি আছে।`);
-      continue;
-    }
-
-    const parsed = parseScore(markPart, maxScore);
+    const parsed = parseScore(scoreRaw, maxScore);
     if (parsed === undefined) {
       warnings.push(
-        `${student.name} (রোল ${toBn(student.roll)})-এর নম্বর "${markPart}" সঠিক নয়।`
+        `${matchedStudent.name} (রোল ${toBn(matchedStudent.roll)})-এর নম্বর "${scoreRaw}" সঠিক নয়।`
       );
       continue;
     }
 
     if (parsed !== null) {
-      scoresMap[student.studentId] = parsed === ABSENT ? "অ" : String(parsed);
+      scoresMap[matchedStudent.studentId] = parsed === ABSENT ? "অ" : String(parsed);
       matchedCount += 1;
     }
   }
 
-  return {
-    scoresMap,
-    matchedCount,
-    warnings,
-  };
+  return { scoresMap, matchedCount, warnings };
 }
 
 function Entry({ exam, cls, subject, students, onSaved }) {
@@ -270,17 +240,20 @@ function Entry({ exam, cls, subject, students, onSaved }) {
   const [dirty, setDirty] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
-  // AI .txt states
+  // পপআপ স্টেট ("ai" | "excel" | null)
+  const [activePopup, setActivePopup] = useState(null);
+
+  // AI পপআপ স্টেট
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [aiTxtInput, setAiTxtInput] = useState("");
   const [suspectNote, setSuspectNote] = useState("");
   const [parseWarnings, setParseWarnings] = useState([]);
   const [autoFillInfo, setAutoFillInfo] = useState("");
 
-  // Excel Roll + Mark paste states
-  const [excelInput, setExcelInput] = useState("");
-  const [excelWarnings, setExcelWarnings] = useState([]);
+  // Excel পপআপ স্টেট
   const [excelInfo, setExcelInfo] = useState("");
+  const [excelWarnings, setExcelWarnings] = useState([]);
+  const fileInputRef = useRef(null);
 
   const { busy, run, view } = useAction();
   const locked = exam.lockedClasses?.includes(cls.id);
@@ -288,14 +261,14 @@ function Entry({ exam, cls, subject, students, onSaved }) {
   useEffect(() => {
     setLoaded(false);
     setDirty(false);
+    setActivePopup(null);
     setCopiedPrompt(false);
     setAiTxtInput("");
     setSuspectNote("");
     setParseWarnings([]);
     setAutoFillInfo("");
-    setExcelInput("");
-    setExcelWarnings([]);
     setExcelInfo("");
+    setExcelWarnings([]);
 
     run(async () => {
       const snap = await getDoc(doc(db, "marks", marksId(exam.id, cls.id, subject.id)));
@@ -348,19 +321,72 @@ function Entry({ exam, cls, subject, students, onSaved }) {
     }
   };
 
-  const applyExcelToInputs = (rawText = excelInput) => {
-    if (locked) return;
-    const { scoresMap, matchedCount, warnings } = parseExcelRollMarks(
-      rawText,
-      students,
-      subject.full
-    );
+  const downloadExcelTemplate = () => {
+    const header = ["রোল", "নাম", "নম্বর"];
+    const body = (students || []).map((s) => {
+      const existing = inputs[s.studentId] ?? "";
+      return [s.roll ?? "", s.name ?? "", existing];
+    });
+    const csvContent =
+      "\uFEFF" +
+      [header, ...body]
+        .map((r) =>
+          r
+            .map((cell) => `"${String(cell).replace(/"/g, '""')}"`)
+            .join(",")
+        )
+        .join("\n");
 
-    setInputs((prev) => ({ ...prev, ...scoresMap }));
-    setExcelWarnings(warnings);
-    setExcelInfo(`Excel থেকে ${toBn(matchedCount)} জন ছাত্রের নম্বর বসানো হয়েছে।`);
-    if (matchedCount > 0) {
-      setDirty(true);
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${cls.name}-${subject.name}-marks.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExcelFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || locked) return;
+
+    setExcelWarnings([]);
+    setExcelInfo("");
+
+    try {
+      let rows2D = [];
+      const lowerName = file.name.toLowerCase();
+
+      if (lowerName.endsWith(".xlsx") || lowerName.endsWith(".xls")) {
+        const XLSX = await import("xlsx");
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(buf, { type: "array" });
+        const firstSheet = wb.Sheets[wb.SheetNames[0]];
+        rows2D = XLSX.utils.sheet_to_json(firstSheet, { header: 1 });
+      } else {
+        const text = await file.text();
+        rows2D = text.split(/\r?\n/).map((line) => {
+          const delim = line.includes("\t") ? "\t" : ",";
+          return line
+            .split(delim)
+            .map((cell) => cell.replace(/^"|"$/g, "").replace(/""/g, '"').trim());
+        });
+      }
+
+      const { scoresMap, matchedCount, warnings } = parseExcelOrCsvRows(
+        rows2D,
+        students,
+        subject.full
+      );
+
+      setInputs((prev) => ({ ...prev, ...scoresMap }));
+      setExcelWarnings(warnings);
+      setExcelInfo(`${toBn(matchedCount)} জন ছাত্রের নম্বর Excel থেকে বসানো হয়েছে।`);
+      if (matchedCount > 0) setDirty(true);
+    } catch {
+      setExcelWarnings(["ফাইলটি পড়া যায়নি। .csv বা .xlsx ফাইল নির্বাচন করুন।"]);
+    } finally {
+      e.target.value = "";
     }
   };
 
@@ -395,191 +421,6 @@ function Entry({ exam, cls, subject, students, onSaved }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-      {/* Excel Roll + Mark Paste Card */}
-      <div className="card" style={{ border: "1px solid #cbd5e1" }}>
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: "8px",
-            marginBottom: "8px",
-          }}
-        >
-          <h3 style={{ margin: 0, fontSize: "1rem" }}>
-            Excel থেকে রোল ও নম্বর পেস্ট করুন ({cls.name} — {subject.name})
-          </h3>
-          <span className="muted" style={{ fontSize: "0.82rem" }}>
-            প্রতি লাইনে: রোল ও নম্বর (যেমন: ১০১ ৮৫ বা 101	85 বা ১০১ অ)
-          </span>
-        </div>
-
-        <textarea
-          rows={5}
-          disabled={locked}
-          value={excelInput}
-          onChange={(e) => {
-            const val = e.target.value;
-            setExcelInput(val);
-            if (val.trim()) {
-              applyExcelToInputs(val);
-            } else {
-              setExcelWarnings([]);
-              setExcelInfo("");
-            }
-          }}
-          placeholder={`Excel ফাইল থেকে রোল ও নম্বরের কলাম কপি করে এখানে পেস্ট করুন...\nউদাহরণ:\n১\t৭৮\n২\t৮৪\n৩\tঅ`}
-          style={{
-            width: "100%",
-            padding: "8px",
-            borderRadius: "6px",
-            border: "1px solid #cbd5e1",
-            fontSize: "0.9rem",
-            marginBottom: "8px",
-          }}
-        />
-
-        <div className="row" style={{ gap: "8px" }}>
-          <button
-            type="button"
-            disabled={locked || !excelInput.trim()}
-            onClick={() => applyExcelToInputs(excelInput)}
-          >
-            Excel নম্বর বসান
-          </button>
-          {excelInput && (
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => {
-                setExcelInput("");
-                setExcelWarnings([]);
-                setExcelInfo("");
-              }}
-            >
-              মুছে ফেলুন
-            </button>
-          )}
-        </div>
-
-        {excelInfo && (
-          <p className="msg" style={{ marginTop: "10px", marginBottom: 0 }}>
-            {excelInfo}
-          </p>
-        )}
-
-        {excelWarnings.length > 0 && (
-          <div
-            className="msg error"
-            style={{ marginTop: "10px", marginBottom: 0, whiteSpace: "pre-line" }}
-          >
-            <strong>Excel পেস্ট সতর্কতা:</strong>
-            {"\n"}
-            {excelWarnings.join("\n")}
-          </div>
-        )}
-      </div>
-
-      {/* AI .txt Paste & Prompt Copy Card */}
-      <div className="card" style={{ border: "1px solid #cbd5e1" }}>
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: "8px",
-            marginBottom: "8px",
-          }}
-        >
-          <h3 style={{ margin: 0, fontSize: "1rem" }}>
-            AI এর দেওয়া .txt লেখা পেস্ট করুন ({cls.name} — {subject.name})
-          </h3>
-          <button type="button" className="secondary" onClick={handleCopyPrompt}>
-            {copiedPrompt ? "Prompt কপি হয়েছে ✓" : "Prompt কপি করুন"}
-          </button>
-        </div>
-
-        <textarea
-          rows={5}
-          disabled={locked}
-          value={aiTxtInput}
-          onChange={(e) => {
-            const val = e.target.value;
-            setAiTxtInput(val);
-            if (val.trim()) {
-              applyAiTxtToInputs(val);
-            } else {
-              setSuspectNote("");
-              setParseWarnings([]);
-              setAutoFillInfo("");
-            }
-          }}
-          placeholder="প্রথমে 'Prompt কপি করুন' বাটনে চাপ দিয়ে AI-কে দিন, এরপর AI থেকে পাওয়া .txt লেখা এখানে পেস্ট করুন..."
-          style={{
-            width: "100%",
-            padding: "8px",
-            borderRadius: "6px",
-            border: "1px solid #cbd5e1",
-            fontSize: "0.9rem",
-            marginBottom: "8px",
-          }}
-        />
-
-        <div className="row" style={{ gap: "8px" }}>
-          <button
-            type="button"
-            disabled={locked || !aiTxtInput.trim()}
-            onClick={() => applyAiTxtToInputs(aiTxtInput)}
-          >
-            নম্বর বসান
-          </button>
-          {aiTxtInput && (
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => {
-                setAiTxtInput("");
-                setSuspectNote("");
-                setParseWarnings([]);
-                setAutoFillInfo("");
-              }}
-            >
-              মুছে ফেলুন
-            </button>
-          )}
-        </div>
-
-        {autoFillInfo && (
-          <p className="msg" style={{ marginTop: "10px", marginBottom: 0 }}>
-            {autoFillInfo}
-          </p>
-        )}
-
-        {suspectNote && (
-          <div
-            className="msg error"
-            style={{ marginTop: "10px", marginBottom: 0, whiteSpace: "pre-line" }}
-          >
-            <strong>সন্দেহজনক ছাত্রদের তালিকা (AI থেকে আলাদাভাবে চিহ্নিত):</strong>
-            {"\n"}
-            {suspectNote}
-          </div>
-        )}
-
-        {parseWarnings.length > 0 && (
-          <div
-            className="msg error"
-            style={{ marginTop: "10px", marginBottom: 0, whiteSpace: "pre-line" }}
-          >
-            <strong>অমিল / সতর্কতা:</strong>
-            {"\n"}
-            {parseWarnings.join("\n")}
-          </div>
-        )}
-      </div>
-
       {/* মূল নম্বর এন্ট্রি টেবিল */}
       <div className="card">
         <div
@@ -595,19 +436,38 @@ function Entry({ exam, cls, subject, students, onSaved }) {
           <h2 style={{ margin: 0 }}>
             {cls.name} — {subject.name} (পূর্ণ {toBn(subject.full)})
           </h2>
-          <span
-            style={{
-              padding: "4px 10px",
-              borderRadius: "6px",
-              backgroundColor: "#f0fdfa",
-              border: "1px solid #0f766e",
-              color: "#0f766e",
-              fontWeight: 600,
-              fontSize: "0.9rem",
-            }}
-          >
-            এন্ট্রি সম্পন্ন: {toBn(Object.keys(previous).length)} / {toBn(students.length)} জন
-          </span>
+
+          <div className="row" style={{ gap: "8px", alignItems: "center" }}>
+            <button
+              type="button"
+              className="secondary"
+              disabled={locked}
+              onClick={() => setActivePopup("ai")}
+            >
+              AI
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              disabled={locked}
+              onClick={() => setActivePopup("excel")}
+            >
+              Excel
+            </button>
+            <span
+              style={{
+                padding: "4px 10px",
+                borderRadius: "6px",
+                backgroundColor: "#f0fdfa",
+                border: "1px solid #0f766e",
+                color: "#0f766e",
+                fontWeight: 600,
+                fontSize: "0.9rem",
+              }}
+            >
+              এন্ট্রি সম্পন্ন: {toBn(Object.keys(previous).length)} / {toBn(students.length)} জন
+            </span>
+          </div>
         </div>
 
         {locked ? (
@@ -662,11 +522,232 @@ function Entry({ exam, cls, subject, students, onSaved }) {
         </p>
         {view}
       </div>
+
+      {/* AI পপআপ */}
+      {activePopup === "ai" && (
+        <div
+          onClick={() => setActivePopup(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            backgroundColor: "rgba(15, 23, 42, 0.55)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "16px",
+            zIndex: 999,
+          }}
+        >
+          <div
+            className="card"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: "100%",
+              maxWidth: "600px",
+              maxHeight: "90vh",
+              overflowY: "auto",
+              margin: 0,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: "10px",
+              }}
+            >
+              <h3 style={{ margin: 0 }}>
+                AI নম্বর এন্ট্রি ({cls.name} — {subject.name})
+              </h3>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setActivePopup(null)}
+              >
+                বন্ধ করুন
+              </button>
+            </div>
+
+            <div className="row" style={{ gap: "8px", marginBottom: "10px" }}>
+              <button type="button" className="secondary" onClick={handleCopyPrompt}>
+                {copiedPrompt ? "Prompt কপি হয়েছে ✓" : "Prompt কপি করুন"}
+              </button>
+            </div>
+
+            <textarea
+              rows={5}
+              value={aiTxtInput}
+              onChange={(e) => {
+                const val = e.target.value;
+                setAiTxtInput(val);
+                if (val.trim()) {
+                  applyAiTxtToInputs(val);
+                } else {
+                  setSuspectNote("");
+                  setParseWarnings([]);
+                  setAutoFillInfo("");
+                }
+              }}
+              placeholder="AI থেকে কপি করা .txt লেখা এখানে পেস্ট করুন..."
+              style={{
+                width: "100%",
+                padding: "8px",
+                borderRadius: "6px",
+                border: "1px solid #cbd5e1",
+                fontSize: "0.9rem",
+                marginBottom: "8px",
+              }}
+            />
+
+            <div className="row" style={{ gap: "8px" }}>
+              <button
+                type="button"
+                disabled={!aiTxtInput.trim()}
+                onClick={() => applyAiTxtToInputs(aiTxtInput)}
+              >
+                নম্বর বসান
+              </button>
+              {aiTxtInput && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => {
+                    setAiTxtInput("");
+                    setSuspectNote("");
+                    setParseWarnings([]);
+                    setAutoFillInfo("");
+                  }}
+                >
+                  মুছে ফেলুন
+                </button>
+              )}
+            </div>
+
+            {autoFillInfo && (
+              <p className="msg" style={{ marginTop: "10px", marginBottom: 0 }}>
+                {autoFillInfo}
+              </p>
+            )}
+
+            {suspectNote && (
+              <div
+                className="msg error"
+                style={{ marginTop: "10px", marginBottom: 0, whiteSpace: "pre-line" }}
+              >
+                <strong>সন্দেহজনক ছাত্রদের তালিকা:</strong>
+                {"\n"}
+                {suspectNote}
+              </div>
+            )}
+
+            {parseWarnings.length > 0 && (
+              <div
+                className="msg error"
+                style={{ marginTop: "10px", marginBottom: 0, whiteSpace: "pre-line" }}
+              >
+                <strong>অমিল / সতর্কতা:</strong>
+                {"\n"}
+                {parseWarnings.join("\n")}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Excel পপআপ */}
+      {activePopup === "excel" && (
+        <div
+          onClick={() => setActivePopup(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            backgroundColor: "rgba(15, 23, 42, 0.55)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "16px",
+            zIndex: 999,
+          }}
+        >
+          <div
+            className="card"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: "100%",
+              maxWidth: "540px",
+              maxHeight: "90vh",
+              overflowY: "auto",
+              margin: 0,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                marginBottom: "10px",
+              }}
+            >
+              <h3 style={{ margin: 0 }}>
+                Excel নম্বর এন্ট্রি ({cls.name} — {subject.name})
+              </h3>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => setActivePopup(null)}
+              >
+                বন্ধ করুন
+              </button>
+            </div>
+
+            <p className="muted" style={{ fontSize: "0.88rem", marginBottom: "12px" }}>
+              প্রথমে শীট ডাউনলোড করে নম্বর বসান (অনুপস্থিত হলে <strong>অ</strong> লিখুন), এরপর ফাইল আপলোড করুন।
+            </p>
+
+            <div className="row" style={{ gap: "8px", marginBottom: "10px" }}>
+              <button type="button" className="secondary" onClick={downloadExcelTemplate}>
+                শীট ডাউনলোড (.csv)
+              </button>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                Excel / CSV ফাইল আপলোড
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".csv,.xlsx,.xls"
+                style={{ display: "none" }}
+                onChange={handleExcelFileChange}
+              />
+            </div>
+
+            {excelInfo && (
+              <p className="msg" style={{ marginTop: "10px", marginBottom: 0 }}>
+                {excelInfo}
+              </p>
+            )}
+
+            {excelWarnings.length > 0 && (
+              <div
+                className="msg error"
+                style={{ marginTop: "10px", marginBottom: 0, whiteSpace: "pre-line" }}
+              >
+                <strong>অমিল / সতর্কতা:</strong>
+                {"\n"}
+                {excelWarnings.join("\n")}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-function AdminMarks() {
+function MarksContent() {
   const { profile } = useAuth();
   const [exams, setExams] = useState([]);
   const [classes, setClasses] = useState([]);
@@ -674,9 +755,11 @@ function AdminMarks() {
   const [sel, setSel] = useState({ session: "", exam: "", cls: "", subject: "" });
   const [students, setStudents] = useState([]);
   const [entryCounts, setEntryCounts] = useState({});
+  const [classRemainingMap, setClassRemainingMap] = useState({});
   const [loadingStats, setLoadingStats] = useState(false);
 
   const { run, view } = useAction();
+  const isAdmin = profile?.role === "admin";
 
   useEffect(() => {
     run(async () => {
@@ -709,21 +792,110 @@ function AdminMarks() {
     [filteredExams, sel.exam]
   );
 
+  // শিক্ষক হলে শুধু তার বরাদ্দকৃত কিতাবের জামাতগুলো দেখাবে; অ্যাডমিন হলে সব জামাত
+  const visibleClasses = useMemo(() => {
+    if (!profile) return [];
+    if (isAdmin) return classes;
+    return classes.filter((c) => {
+      const subjList = currentExam ? getSubjectsForExam(currentExam, c) : c.subjects || [];
+      return subjList.some((s) => profile.assigned?.includes(`${c.id}__${s.id}`));
+    });
+  }, [classes, profile, isAdmin, currentExam]);
+
   const currentClass = useMemo(
-    () => classes.find((c) => c.id === sel.cls) || null,
-    [classes, sel.cls]
+    () => visibleClasses.find((c) => c.id === sel.cls) || null,
+    [visibleClasses, sel.cls]
   );
 
+  // নির্বাচিত জামাতের কিতাবগুলো (শিক্ষক হলে শুধু তার নিজের কিতাবগুলো)
   const subjects = useMemo(() => {
-    if (!currentExam || !currentClass) return [];
-    return getSubjectsForExam(currentExam, currentClass);
-  }, [currentExam, currentClass]);
+    if (!currentExam || !currentClass || !profile) return [];
+    const list = getSubjectsForExam(currentExam, currentClass);
+    if (isAdmin) return list;
+    return list.filter((s) => profile.assigned?.includes(`${currentClass.id}__${s.id}`));
+  }, [currentExam, currentClass, profile, isAdmin]);
 
   const currentSubject = useMemo(
     () => subjects.find((s) => s.id === sel.subject) || null,
     [subjects, sel.subject]
   );
 
+  // পরীক্ষা সিলেক্ট হলে প্রতিটি জামাতের কয়টি কিতাব এন্ট্রি বাকি বা সব শেষ তা হিসাব করা
+  useEffect(() => {
+    if (!currentExam || !visibleClasses.length) {
+      setClassRemainingMap({});
+      return;
+    }
+
+    let cancelled = false;
+
+    (async () => {
+      const nextMap = {};
+
+      await Promise.all(
+        visibleClasses.map(async (c) => {
+          const enrolled = await getEnrollments(currentExam.session, c.id);
+          const validIds = new Set(enrolled.map((st) => st.studentId));
+          const allSubj = getSubjectsForExam(currentExam, c);
+          const relevantSubj = isAdmin
+            ? allSubj
+            : allSubj.filter((s) => profile?.assigned?.includes(`${c.id}__${s.id}`));
+
+          if (!relevantSubj.length) {
+            nextMap[c.id] = { totalSubj: 0, remainingSubj: 0, allDone: true };
+            return;
+          }
+
+          if (!enrolled.length) {
+            nextMap[c.id] = {
+              totalSubj: relevantSubj.length,
+              remainingSubj: 0,
+              allDone: true,
+            };
+            return;
+          }
+
+          const snaps = await Promise.all(
+            relevantSubj.map((s) =>
+              getDoc(doc(db, "marks", marksId(currentExam.id, c.id, s.id)))
+            )
+          );
+
+          let remaining = 0;
+          relevantSubj.forEach((s, idx) => {
+            const scores = snaps[idx]?.data()?.scores || {};
+            const doneStudents = Object.keys(scores).filter(
+              (stId) =>
+                validIds.has(stId) &&
+                scores[stId] !== null &&
+                scores[stId] !== undefined &&
+                scores[stId] !== ""
+            ).length;
+
+            if (doneStudents < enrolled.length) {
+              remaining += 1;
+            }
+          });
+
+          nextMap[c.id] = {
+            totalSubj: relevantSubj.length,
+            remainingSubj: remaining,
+            allDone: remaining === 0,
+          };
+        })
+      );
+
+      if (!cancelled) {
+        setClassRemainingMap(nextMap);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentExam, visibleClasses, isAdmin, profile]);
+
+  // জামাত সিলেক্ট হলে ছাত্র তালিকা এবং কিতাবভিত্তিক এন্ট্রি সংখ্যা লোড করা
   useEffect(() => {
     if (!currentExam || !currentClass) {
       setStudents([]);
@@ -736,12 +908,12 @@ function AdminMarks() {
 
     (async () => {
       try {
-        const rawList = await getEnrollments(currentExam.session, currentClass.id);
-        const list = rawList.filter(
-          (st) => !Array.isArray(st.excludedExams) || !st.excludedExams.includes(currentExam.id)
-        );
+        const list = await getEnrollments(currentExam.session, currentClass.id);
         const validStudentIds = new Set(list.map((st) => st.studentId));
-        const subjList = getSubjectsForExam(currentExam, currentClass);
+        const allSubj = getSubjectsForExam(currentExam, currentClass);
+        const subjList = isAdmin
+          ? allSubj
+          : allSubj.filter((s) => profile?.assigned?.includes(`${currentClass.id}__${s.id}`));
 
         const snaps = await Promise.all(
           subjList.map((s) =>
@@ -752,6 +924,8 @@ function AdminMarks() {
         if (cancelled) return;
 
         const counts = {};
+        let remainingSubj = 0;
+
         subjList.forEach((s, idx) => {
           const scores = snaps[idx]?.data()?.scores || {};
           const enteredCount = Object.keys(scores).filter(
@@ -762,10 +936,22 @@ function AdminMarks() {
               scores[stId] !== ""
           ).length;
           counts[s.id] = enteredCount;
+
+          if (list.length > 0 && enteredCount < list.length) {
+            remainingSubj += 1;
+          }
         });
 
         setStudents(list);
         setEntryCounts(counts);
+        setClassRemainingMap((prev) => ({
+          ...prev,
+          [currentClass.id]: {
+            totalSubj: subjList.length,
+            remainingSubj,
+            allDone: subjList.length === 0 || list.length === 0 || remainingSubj === 0,
+          },
+        }));
       } finally {
         if (!cancelled) setLoadingStats(false);
       }
@@ -774,37 +960,93 @@ function AdminMarks() {
     return () => {
       cancelled = true;
     };
-  }, [currentExam, currentClass]);
+  }, [currentExam, currentClass, isAdmin, profile]);
 
-  if (profile && profile.role !== "admin") {
-    return <p className="msg error">এই পেজটি শুধুমাত্র অ্যাডমিনের জন্য সংরক্ষিত।</p>;
-  }
+  const handleSubjectSaved = (subjId, newCount) => {
+    setEntryCounts((prev) => {
+      const updated = { ...prev, [subjId]: newCount };
+      if (currentClass) {
+        const remaining = subjects.reduce((acc, s) => {
+          const c = updated[s.id] ?? 0;
+          if (students.length > 0 && c < students.length) return acc + 1;
+          return acc;
+        }, 0);
+
+        setClassRemainingMap((clsPrev) => ({
+          ...clsPrev,
+          [currentClass.id]: {
+            totalSubj: subjects.length,
+            remainingSubj: remaining,
+            allDone: subjects.length === 0 || students.length === 0 || remaining === 0,
+          },
+        }));
+      }
+      return updated;
+    });
+  };
 
   return (
     <>
-      <h1>নম্বর এন্ট্রি (অ্যাডমিন)</h1>
+      <h1>নম্বর এন্ট্রি</h1>
 
       <div className="card row">
-        <Select
-          label="শিক্ষাবর্ষ"
-          value={sel.session}
-          onChange={(v) => setSel({ session: v, exam: "", cls: "", subject: "" })}
-          options={sessions.map((yr) => ({ value: yr, label: toBn(yr) }))}
-        />
-        <Select
-          label="পরীক্ষা"
-          value={sel.exam}
-          onChange={(v) => setSel({ ...sel, exam: v, cls: "", subject: "" })}
-          options={filteredExams.map((e) => ({ value: e.id, label: e.name }))}
-        />
-        <Select
-          label="জামাত"
-          value={sel.cls}
-          onChange={(v) => setSel({ ...sel, cls: v, subject: "" })}
-          options={classes.map((c) => ({ value: c.id, label: c.name }))}
-        />
+        <label>
+          শিক্ষাবর্ষ
+          <select
+            value={sel.session}
+            onChange={(e) => setSel({ session: e.target.value, exam: "", cls: "", subject: "" })}
+          >
+            <option value="">নির্বাচন করুন</option>
+            {sessions.map((yr) => (
+              <option key={yr} value={yr}>
+                {toBn(yr)}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label>
+          পরীক্ষা
+          <select
+            value={sel.exam}
+            onChange={(e) => setSel({ ...sel, exam: e.target.value, cls: "", subject: "" })}
+          >
+            <option value="">নির্বাচন করুন</option>
+            {filteredExams.map((e) => (
+              <option key={e.id} value={e.id}>
+                {e.name}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label>
+          জামাত
+          <select
+            value={sel.cls}
+            onChange={(e) => setSel({ ...sel, cls: e.target.value, subject: "" })}
+          >
+            <option value="">নির্বাচন করুন</option>
+            {visibleClasses.map((c) => {
+              const info = classRemainingMap[c.id];
+              let statusText = "";
+              if (currentExam && info && info.totalSubj > 0) {
+                statusText = info.allDone
+                  ? " — সব কিতাব শেষ"
+                  : ` — ${toBn(info.remainingSubj)}টি কিতাব বাকি`;
+              }
+              return (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                  {statusText}
+                </option>
+              );
+            })}
+          </select>
+        </label>
       </div>
 
+      {/* জামাত অনুযায়ী কিতাবের পাশাপাশি সোয়াইপযোগ্য কার্ড */}
       {currentExam && currentClass && (
         <div className="card" style={{ padding: "14px" }}>
           <div
@@ -826,7 +1068,11 @@ function AdminMarks() {
           {loadingStats ? (
             <p className="muted">কিতাবের তথ্য লোড হচ্ছে…</p>
           ) : subjects.length === 0 ? (
-            <p className="msg">এই জামাতে কোনো কিতাব যুক্ত নেই।</p>
+            <p className="msg">
+              {isAdmin
+                ? "এই জামাতে কোনো কিতাব যুক্ত নেই।"
+                : "এই জামাতে আপনার নামে কোনো কিতাব বরাদ্দ নেই।"}
+            </p>
           ) : (
             <div
               style={{
@@ -954,9 +1200,7 @@ function AdminMarks() {
             cls={currentClass}
             subject={currentSubject}
             students={students}
-            onSaved={(subjId, newCount) =>
-              setEntryCounts((prev) => ({ ...prev, [subjId]: newCount }))
-            }
+            onSaved={handleSubjectSaved}
           />
         )}
       </div>
@@ -964,10 +1208,12 @@ function AdminMarks() {
   );
 }
 
-export default function AdminMarksPage() {
+export default function MarksPage() {
   return (
     <Guard>
-      <AdminMarks />
+      <TeacherPanelShell>
+        <MarksContent />
+      </TeacherPanelShell>
     </Guard>
   );
 }

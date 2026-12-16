@@ -18,8 +18,10 @@ export default function Login() {
   const router = useRouter();
 
   useEffect(() => {
-    if (profile) router.replace(profile.role === "admin" ? "/admin" : "/marks");
-  }, [profile, router]);
+  if (profile) {
+    router.replace(profile.role === "admin" ? "/admin" : "/teacher");
+  }
+}, [profile, router]);
 
   function submit(e) {
     e.preventDefault();
