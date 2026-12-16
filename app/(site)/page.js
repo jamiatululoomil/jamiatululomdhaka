@@ -87,7 +87,7 @@ export default function Home() {
       <Academics courses={site.courses || []} features={home.features} deptImage={home.deptImage} />
       <People leaders={home.leaders} history={home.history} teachers={teachers} />
       <Updates />
-      <Donate funds={home.donateFunds} info={home.donateInfo} />
+       {/* <Donate funds={home.donateFunds} info={home.donateInfo} /> */}
     </div>
   );
 }
