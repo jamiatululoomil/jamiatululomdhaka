@@ -13,7 +13,6 @@ import { db, firebaseConfig } from "@/lib/firebase";
 import { getAll, getClasses, getExams, getEnrollments } from "@/lib/data";
 import { useAction } from "@/components/ui";
 
-// আলাদা অ্যাপ দিয়ে অ্যাকাউন্ট খোলা হয়, যাতে অ্যাডমিন লগআউট না হন
 async function createAccount(email, password) {
   const temp = initializeApp(firebaseConfig, `temp-${Date.now()}`);
   try {
@@ -27,7 +26,6 @@ async function createAccount(email, password) {
   }
 }
 
-// বাংলা সংখ্যা কনভার্টার
 function toBn(n) {
   const map = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯"];
   return String(n)
@@ -36,11 +34,23 @@ function toBn(n) {
     .join("");
 }
 
-const makeAssignKey = (classId, subjectId) => `${classId}__${subjectId}`;
+function parseOrder(val, fallback = 9999) {
+  if (val === "" || val === null || val === undefined) return fallback;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function sortByOrder(list) {
+  return [...(list || [])].sort((a, b) => {
+    const oa = parseOrder(a.order, 9999);
+    const ob = parseOrder(b.order, 9999);
+    if (oa !== ob) return oa - ob;
+    return String(a.name || "").localeCompare(String(b.name || ""), "bn");
+  });
+}
 
 // ========== মার্কশিট প্রিন্ট জেনারেটর (ছাত্র নাম প্রি-ফিল্ড) ==========
 function openMarksheetPrint({ teacherName, examLabel, selectedItems }) {
-  // selectedItems: [{ className, subjectName, classId, subjectId, students: [{name, roll}] }]
   const fixedPages = selectedItems
     .map((item) => {
       const students = (item.students || []).slice().sort((a, b) => {
@@ -49,7 +59,7 @@ function openMarksheetPrint({ teacherName, examLabel, selectedItems }) {
         return ra - rb;
       });
 
-      const total = Math.max(students.length, 40); // অন্তত ৪০ রো
+      const total = Math.max(students.length, 40);
       const mid = Math.ceil(total / 2);
 
       const leftList = [];
@@ -60,7 +70,6 @@ function openMarksheetPrint({ teacherName, examLabel, selectedItems }) {
       for (let i = mid; i < total; i++) {
         rightList.push(students[i] || null);
       }
-      // ডানদিক কম হলে সমান করুন
       while (rightList.length < leftList.length) {
         rightList.push(null);
       }
@@ -173,12 +182,15 @@ function openMarksheetPrint({ teacherName, examLabel, selectedItems }) {
 function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
   const [editMode, setEditMode] = useState(false);
   const [resetMode, setResetMode] = useState(false);
+  const [order, setOrder] = useState(teacher.order ?? "");
   const [name, setName] = useState(teacher.name || "");
+  const [designation, setDesignation] = useState(teacher.designation || "");
   const [phone, setPhone] = useState(teacher.phone || "");
+  const [photo, setPhoto] = useState(teacher.photo || "");
+  const [imgError, setImgError] = useState(false);
   const [newPassword, setNewPassword] = useState("");
   const [showMarkModal, setShowMarkModal] = useState(false);
 
-  // নতুন: আগে বর্ষ, তারপর পরীক্ষা
   const [selectedSession, setSelectedSession] = useState("");
   const [selectedExamId, setSelectedExamId] = useState("");
   const [checkedKeys, setCheckedKeys] = useState({});
@@ -187,7 +199,15 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
 
   const { busy, run, view } = useAction();
 
-  // ইউনিক সেশন লিস্ট
+  useEffect(() => {
+    setOrder(teacher.order ?? "");
+    setName(teacher.name || "");
+    setDesignation(teacher.designation || "");
+    setPhone(teacher.phone || "");
+    setPhoto(teacher.photo || "");
+    setImgError(false);
+  }, [teacher]);
+
   const sessions = useMemo(() => {
     const set = new Set();
     (exams || []).forEach((ex) => {
@@ -196,13 +216,11 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
     return [...set].sort((a, b) => String(b).localeCompare(String(a)));
   }, [exams]);
 
-  // সিলেক্টেড সেশন অনুযায়ী পরীক্ষা
   const filteredExams = useMemo(() => {
     if (!selectedSession) return [];
     return (exams || []).filter((ex) => ex.session === selectedSession);
   }, [exams, selectedSession]);
 
-  // মোডাল খুললে
   const openMarkModal = () => {
     const initial = {};
     assignedItems.forEach((item) => {
@@ -211,7 +229,6 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
     setCheckedKeys(initial);
     setStudentCountInfo("");
 
-    // ডিফল্ট: সবচেয়ে নতুন সেশন
     if (sessions.length > 0) {
       const latest = sessions[0];
       setSelectedSession(latest);
@@ -259,7 +276,6 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
         selected.map(async (item) => {
           let students = [];
           try {
-            // Admin Marks পেজের মতোই কল
             students = await getEnrollments(exam.session, item.classId);
             if (!Array.isArray(students)) students = [];
           } catch (err) {
@@ -277,7 +293,6 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
         })
       );
 
-      // চেক: কোনো ছাত্র পাওয়া গেছে কিনা
       const totalStudents = withStudents.reduce(
         (sum, it) => sum + (it.students?.length || 0),
         0
@@ -287,7 +302,6 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
         setStudentCountInfo(
           "এই জামাত/শিক্ষাবর্ষে কোনো ছাত্র পাওয়া যায়নি। খালি শিট প্রিন্ট হবে।"
         );
-        // তবুও প্রিন্ট করতে দিন (খালি)
       } else {
         setStudentCountInfo(`${toBn(totalStudents)} জন ছাত্রের নাম লোড হয়েছে।`);
       }
@@ -306,19 +320,24 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
     }
   };
 
-  // নাম ও ফোন আপডেট
+  // সিরিয়াল, নাম, পদবি, ফোন ও ছবির লিংক আপডেট
   const handleSave = () => {
     run(async () => {
+      const cleanPhoto = photo.trim();
+      const nextOrder = order === "" ? 9999 : Number(order);
       await updateDoc(doc(db, "users", teacher.id), {
+        order: Number.isFinite(nextOrder) ? nextOrder : 9999,
         name: name.trim(),
+        designation: designation.trim(),
         phone: phone.trim(),
+        photo: cleanPhoto,
       });
+      setImgError(false);
       setEditMode(false);
       onUpdate();
-    }, "শিক্ষকের তথ্য সংরক্ষণ হয়েছে।");
+    }, "শিক্ষকের তথ্য ও সিরিয়াল সংরক্ষণ হয়েছে।");
   };
 
-  // পাসওয়ার্ড রিসেট
   const handlePasswordReset = (e) => {
     e.preventDefault();
     if (newPassword.length < 6) {
@@ -338,27 +357,123 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
     }, "নতুন পাসওয়ার্ড সেট হয়েছে।");
   };
 
+  const activePhoto = (editMode ? photo : teacher.photo || "").trim();
+  const displayOrder =
+    teacher.order !== undefined && teacher.order !== null && teacher.order !== ""
+      ? toBn(teacher.order)
+      : "—";
+
   return (
     <div className="card">
       {editMode ? (
-        <div className="row" style={{ marginBottom: "12px" }}>
+        <div className="row" style={{ marginBottom: "12px", flexWrap: "wrap", gap: "10px" }}>
+          <label style={{ width: "90px" }}>
+            সিরিয়াল
+            <input
+              type="number"
+              min="1"
+              value={order}
+              onChange={(e) => setOrder(e.target.value)}
+            />
+          </label>
           <label>
             নাম
             <input value={name} onChange={(e) => setName(e.target.value)} />
           </label>
           <label>
+            পদবি
+            <input
+              placeholder="যেমন: উস্তাদ / মুহাদ্দিস"
+              value={designation}
+              onChange={(e) => setDesignation(e.target.value)}
+            />
+          </label>
+          <label>
             ফোন
             <input value={phone} onChange={(e) => setPhone(e.target.value)} />
           </label>
+          <label style={{ flex: "1 1 220px" }}>
+            ছবির লিংক
+            <input
+              type="url"
+              placeholder="https://..."
+              value={photo}
+              onChange={(e) => {
+                setPhoto(e.target.value);
+                setImgError(false);
+              }}
+            />
+          </label>
         </div>
       ) : (
-        <h2>
-          {teacher.name} <span className="muted">{teacher.email}</span>
-          {teacher.phone && <span className="muted"> | {teacher.phone}</span>}
-        </h2>
+        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+          <span
+            style={{
+              minWidth: "34px",
+              height: "34px",
+              borderRadius: "6px",
+              background: "#f1f5f9",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontWeight: 700,
+              fontSize: "13px",
+              flexShrink: 0,
+            }}
+            title="সিরিয়াল নম্বর"
+          >
+            #{displayOrder}
+          </span>
+          {activePhoto && !imgError && (
+            <img
+              src={activePhoto}
+              alt={teacher.name || "উস্তাদের ছবি"}
+              onError={() => setImgError(true)}
+              style={{
+                width: "56px",
+                height: "56px",
+                objectFit: "cover",
+                borderRadius: "8px",
+                border: "1px solid #ddd",
+                flexShrink: 0,
+              }}
+            />
+          )}
+          <div>
+            <h2 style={{ margin: 0 }}>
+              {teacher.name}{" "}
+              {teacher.designation && (
+                <span className="muted">({teacher.designation})</span>
+              )}
+              {teacher.email && <span className="muted"> — {teacher.email}</span>}
+              {teacher.phone && <span className="muted"> | {teacher.phone}</span>}
+            </h2>
+          </div>
+        </div>
       )}
 
-      {/* বরাদ্দকৃত কিতাবগুলো */}
+      {editMode && activePhoto && !imgError && (
+        <div style={{ marginBottom: "10px" }}>
+          <img
+            src={activePhoto}
+            alt="ছবির প্রিভিউ"
+            onError={() => setImgError(true)}
+            style={{
+              width: "72px",
+              height: "72px",
+              objectFit: "cover",
+              borderRadius: "8px",
+              border: "1px solid #ddd",
+            }}
+          />
+        </div>
+      )}
+      {activePhoto && imgError && (
+        <p className="muted" style={{ fontSize: "12px", marginTop: "6px" }}>
+          ছবির লিংকটি লোড করা যাচ্ছে না।
+        </p>
+      )}
+
       <div style={{ marginTop: "8px", marginBottom: "10px" }}>
         {assignedItems.length > 0 ? (
           <div style={{ fontSize: "13px", lineHeight: 1.5 }}>
@@ -378,7 +493,6 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
         )}
       </div>
 
-      {/* পাসওয়ার্ড রিসেট */}
       {resetMode && (
         <form
           className="row"
@@ -418,7 +532,18 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
             <button disabled={busy} onClick={handleSave}>
               সংরক্ষণ করুন
             </button>
-            <button className="danger" onClick={() => setEditMode(false)}>
+            <button
+              className="danger"
+              onClick={() => {
+                setEditMode(false);
+                setOrder(teacher.order ?? "");
+                setName(teacher.name || "");
+                setDesignation(teacher.designation || "");
+                setPhone(teacher.phone || "");
+                setPhoto(teacher.photo || "");
+                setImgError(false);
+              }}
+            >
               বাতিল
             </button>
           </>
@@ -430,7 +555,7 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
                 setResetMode(false);
               }}
             >
-              তথ্য এডিট
+              তথ্য ও সিরিয়াল এডিট
             </button>
             <button
               onClick={() => {
@@ -456,7 +581,6 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
       </p>
       {view}
 
-      {/* ========== মার্কশিট পপআপ ========== */}
       {showMarkModal && (
         <div
           style={{
@@ -487,7 +611,6 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
               মার্কশিট প্রিন্ট — {teacher.name}
             </h2>
 
-            {/* ১. শিক্ষাবর্ষ */}
             <label style={{ display: "block", marginBottom: "12px" }}>
               ১. শিক্ষাবর্ষ সিলেক্ট করুন
               <select
@@ -504,7 +627,6 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
               </select>
             </label>
 
-            {/* ২. পরীক্ষা */}
             <label style={{ display: "block", marginBottom: "12px" }}>
               ২. পরীক্ষা সিলেক্ট করুন
               <select
@@ -525,7 +647,6 @@ function TeacherCard({ teacher, assignedItems, exams, onRemove, onUpdate }) {
               </select>
             </label>
 
-            {/* ৩. কিতাব চেকবক্স */}
             <div style={{ marginBottom: "8px", fontWeight: 600 }}>
               ৩. কোন কোন কিতাবের নম্বরপত্র চাই?
             </div>
@@ -609,7 +730,14 @@ export default function Teachers() {
   const [classes, setClasses] = useState([]);
   const [exams, setExams] = useState([]);
   const [search, setSearch] = useState("");
-  const [form, setForm] = useState({ name: "", phone: "", password: "" });
+  const [form, setForm] = useState({
+    order: "",
+    name: "",
+    designation: "",
+    phone: "",
+    photo: "",
+    password: "",
+  });
   const { busy, run, view } = useAction();
 
   const load = async () => {
@@ -618,10 +746,10 @@ export default function Teachers() {
       getClasses(),
       getExams(),
     ]);
-    setTeachers(users.filter((u) => u.role === "teacher"));
+    const teacherRows = users.filter((u) => u.role === "teacher");
+    setTeachers(sortByOrder(teacherRows));
     setClasses(clsList || []);
 
-    // মধ্যবর্তী ও চূড়ান্ত বাদ
     const filtered = (examList || []).filter((ex) => {
       const n = (ex.name || "").toLowerCase();
       return (
@@ -638,7 +766,6 @@ export default function Teachers() {
     run(load);
   }, []);
 
-  // প্রতিটি শিক্ষকের বরাদ্দকৃত আইটেম
   const assignedByTeacher = useMemo(() => {
     const classById = new Map(classes.map((c) => [c.id, c]));
     const map = {};
@@ -675,14 +802,33 @@ export default function Teachers() {
       const email = `${cleanPhone}@juid.com`;
       const uid = await createAccount(email, form.password);
 
+      const maxOrder = Math.max(
+        0,
+        ...teachers.map((t) => parseOrder(t.order, 0)).filter((n) => n < 9999)
+      );
+      const nextOrder =
+        form.order !== "" && Number.isFinite(Number(form.order))
+          ? Number(form.order)
+          : maxOrder + 1;
+
       await setDoc(doc(db, "users", uid), {
+        order: nextOrder,
         name: form.name.trim(),
+        designation: form.designation.trim(),
         phone: cleanPhone,
+        photo: form.photo.trim(),
         email,
         role: "teacher",
       });
 
-      setForm({ name: "", phone: "", password: "" });
+      setForm({
+        order: "",
+        name: "",
+        designation: "",
+        phone: "",
+        photo: "",
+        password: "",
+      });
       await load();
     }, "শিক্ষক যোগ হয়েছে।");
   }
@@ -705,8 +851,10 @@ export default function Teachers() {
     if (!q) return true;
     return (
       (t.name && t.name.toLowerCase().includes(q)) ||
+      (t.designation && t.designation.toLowerCase().includes(q)) ||
       (t.phone && t.phone.includes(q)) ||
-      (t.email && t.email.toLowerCase().includes(q))
+      (t.email && t.email.toLowerCase().includes(q)) ||
+      (t.order !== undefined && String(t.order).includes(q))
     );
   });
 
@@ -714,14 +862,31 @@ export default function Teachers() {
     <>
       <h1>শিক্ষক</h1>
 
-      <form className="card row" onSubmit={add}>
+      <form className="card row" onSubmit={add} style={{ flexWrap: "wrap", gap: "10px" }}>
+        <label style={{ width: "95px" }}>
+          সিরিয়াল
+          <input
+            type="number"
+            min="1"
+            placeholder="যেমন: ১"
+            {...field("order")}
+          />
+        </label>
         <label>
           নাম
           <input required {...field("name")} />
         </label>
         <label>
+          পদবি
+          <input placeholder="যেমন: উস্তাদ / মুহাদ্দিস" {...field("designation")} />
+        </label>
+        <label>
           ফোন নম্বর
           <input type="tel" required placeholder="017..." {...field("phone")} />
+        </label>
+        <label style={{ flex: "1 1 220px" }}>
+          ছবির লিংক (ঐচ্ছিক)
+          <input type="url" placeholder="https://..." {...field("photo")} />
         </label>
         <label>
           পাসওয়ার্ড (কমপক্ষে ৬)
@@ -740,7 +905,7 @@ export default function Teachers() {
       <div className="card" style={{ marginTop: "16px", marginBottom: "16px" }}>
         <input
           type="search"
-          placeholder="নাম বা ফোন নম্বর দিয়ে শিক্ষক খুঁজুন..."
+          placeholder="নাম, পদবি, সিরিয়াল বা ফোন নম্বর দিয়ে শিক্ষক খুঁজুন..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           style={{ width: "100%" }}

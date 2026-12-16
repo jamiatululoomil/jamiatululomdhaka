@@ -1,0 +1,22 @@
+.header { position:sticky; top:10px; z-index:20; width:min(1100px,100% - 24px); margin:10px auto; font-family:"Hind Siliguri",sans-serif; }
+.bar { display:flex; align-items:center; gap:14px; min-height:68px; padding:8px 12px; border-radius:99px; background:rgba(255,255,255,.95); backdrop-filter:blur(10px); box-shadow:0 8px 30px rgba(13,31,71,.18); }
+.brand { display:flex; align-items:center; gap:10px; margin-right:auto; text-decoration:none; color:#151a26; line-height:1.3; }
+.brand img, .brand > span:first-child:not(:only-child) { width:44px; height:44px; border-radius:50%; object-fit:cover; flex:none; display:grid; place-items:center; background:#17336b; color:#dcef73; }
+.brand b { display:block; font-size:15px; }
+.brand small { display:block; font-size:12px; color:#5d667a; }
+.links { display:flex; align-items:center; gap:2px; }
+.links a { color:#151a26; text-decoration:none; padding:7px 10px; border-radius:99px; font-size:15px; }
+.links a:hover, .links a.active { background:#eef1f8; color:#17336b; font-weight:600; }
+.links a.result { background:#17336b; color:#fff; padding:8px 18px; margin-left:6px; }
+.header .menu { display:none; background:#17336b; border-color:#17336b; color:#fff; border-radius:99px; }
+.footer { background:#0d1f47; color:#cfd7ea; border-radius:28px 28px 0 0; padding:44px 0 20px; overflow:hidden; font-family:"Hind Siliguri",sans-serif; }
+.footer h3 { color:#fff; margin-bottom:10px; }
+.footer a { color:#e8edf8; }
+.word { font-family:"Anek Bangla",sans-serif; font-size:clamp(30px,6.4vw,92px); font-weight:800; text-align:center; line-height:1.45; margin-top:28px; background:linear-gradient(180deg,#fff,#ffffff33); -webkit-background-clip:text; background-clip:text; color:transparent; }
+@media (max-width:980px) {
+  .bar { border-radius:28px; }
+  .header .menu { display:block; }
+  .links { display:none; position:absolute; top:calc(100% + 8px); left:0; right:0; flex-direction:column; align-items:stretch; background:#fff; border-radius:22px; padding:12px; box-shadow:0 18px 40px rgba(13,31,71,.2); }
+  .links.open { display:flex; }
+  .links a.result { margin:6px 0 0; text-align:center; }
+}

@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { getSite } from "@/lib/content";
 import { mergeSite, safeUrl, telLink } from "@/lib/site.mjs";
 import { toBn } from "@/lib/result.mjs";
+import c from "./chrome.module.css";
 
 export const SiteContext = createContext({ ...mergeSite(), loaded: false, failed: false });
 export const useSite = () => useContext(SiteContext);
@@ -53,18 +54,18 @@ export function SiteHeader() {
   useEffect(() => setOpen(false), [path]);
   const active = (href) => (href === "/" ? path === "/" : path.startsWith(href));
   return (
-    <header className="site-header no-print">
-      <div className="wrap bar">
-        <Link href="/" className="brand-lg">
+    <header className={`${c.header} no-print`}>
+      <div className={c.bar}>
+        <Link href="/" className={c.brand}>
           <Logo size={44} />
           <span><b>{site.name}</b><small>{site.tagline}</small></span>
         </Link>
-        <button className="menu-btn secondary" aria-expanded={open} aria-controls="site-links" aria-label="মেনু খুলুন বা বন্ধ করুন" onClick={() => setOpen(!open)}>☰</button>
-        <nav id="site-links" className={`links ${open ? "open" : ""}`} aria-label="প্রধান মেনু">
+        <button type="button" className={c.menu} aria-expanded={open} aria-controls="site-links" aria-label="মেনু খুলুন বা বন্ধ করুন" onClick={() => setOpen(!open)}>☰</button>
+        <nav id="site-links" className={`${c.links} ${open ? c.open : ""}`} aria-label="প্রধান মেনু">
           {links.map(([href, label]) => (
-            <Link key={href} href={href} className={active(href) ? "active" : ""} aria-current={active(href) ? "page" : undefined}>{label}</Link>
+            <Link key={href} href={href} className={active(href) ? c.active : ""} aria-current={active(href) ? "page" : undefined}>{label}</Link>
           ))}
-          <Link href="/result" className="result-link">ফলাফল</Link>
+          <Link href="/result" className={c.result}>ফলাফল</Link>
         </nav>
       </div>
     </header>
@@ -86,7 +87,7 @@ export function SiteFooter() {
   const fb = safeUrl(site.facebook);
   const yt = safeUrl(site.youtube);
   return (
-    <footer className="site-footer no-print">
+    <footer className={`${c.footer} no-print`}>
       <div className="wrap">
         <div className="footer-grid">
           <div>
@@ -111,6 +112,7 @@ export function SiteFooter() {
             </ul>
           </div>
         </div>
+        <div className={c.word} aria-hidden="true">{site.name}</div>
         <div className="copyright">
           <span>© {site.name}</span>
           <Link href="/login">শিক্ষক ও অ্যাডমিন লগইন</Link>
