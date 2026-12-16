@@ -3,7 +3,7 @@ import Link from "next/link";
 import { safeUrl } from "@/lib/site.mjs";
 import { toBn } from "@/lib/result.mjs";
 import { IMAGES } from "@/lib/home-defaults";
-import ResultSearch from "@/components/result-search";
+
 import { useReveal, useGsap } from "./useReveal";
 import { Arrow } from "./ui";
 import s from "./home.module.css";
@@ -59,10 +59,7 @@ export default function About({ site, home, teacherCount }) {
         <Link href="#donate" className={`${s.card} ${s.lime}`}><h3>দান ও সহযোগিতা</h3><p>দ্বীনি শিক্ষার প্রসারে অংশ নিন।</p><Arrow /></Link>
       </section>
 
-      <section className={`${s.card} ${s.result}`} data-reveal>
-        <h2>ফলাফল খুঁজুন</h2>
-        <ResultSearch compact />
-      </section>
+      
 
       {site.principalMessage && (
         <blockquote className={`${s.card} ${s.quote}`} data-reveal>
