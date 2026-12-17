@@ -1,9 +1,25 @@
 import "./globals.css";
 import { AuthProvider } from "@/components/auth";
+import PwaRegister from "./components/PwaRegister";
+
+export const viewport = {
+  themeColor: "#008B45",
+  width: "device-width",
+  initialScale: 1,
+};
 
 export const metadata = {
   title: "জামিয়াতুল উলূমিল ইসলামিয়া",
   description: "মাদরাসার পরিচিতি, ভর্তি, নোটিশ ও পরীক্ষার ফলাফল",
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "default",
+    title: "জামিয়াতুল উলূম",
+  },
+  icons: {
+    icon: "/logo.svg",
+    apple: "/logo.svg",
+  },
 };
 
 export default function RootLayout({ children }) {
@@ -18,6 +34,7 @@ export default function RootLayout({ children }) {
         />
       </head>
       <body>
+        <PwaRegister />
         <AuthProvider>{children}</AuthProvider>
       </body>
     </html>
