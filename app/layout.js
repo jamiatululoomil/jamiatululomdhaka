@@ -1,6 +1,6 @@
 import "./globals.css";
 import { AuthProvider } from "@/components/auth";
-import PwaRegister from "./components/PwaRegister";
+import PwaRegister from "@/components/PwaRegister";
 
 export const viewport = {
   themeColor: "#008B45",
