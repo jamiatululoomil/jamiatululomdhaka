@@ -1,8 +1,8 @@
 export default function manifest() {
   return {
-    name: 'Jamiatul Ulumil Islamia Dhaka',
-    short_name: 'Jamiatul Ulum',
-    description: 'Academic Administration & Result Portal - Jamiatul Ulumil Islamia Dhaka',
+    name: 'Jamiatul Uloomil Islamia Dhaka',
+    short_name: 'JIUD',
+    description: 'Website for Jamiatul Uloomil Islamia Dhaka',
     start_url: '/login',
     scope: '/',
     display: 'standalone',
