@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import AdminSidebar from "@/components/sidebar/AdminSidebar";
 import MobileTabBar from "@/components/sidebar/MobileTabBar";
 import "@/components/sidebar/sidebar.css";
+import { Guard } from "@/components/auth";
 
 export default function AdminLayout({ children }) {
   const path = usePathname();
