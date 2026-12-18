@@ -251,8 +251,7 @@ function TabulationPrintSheet({
     <div className="samen-print-wrapper">
       <style>{`
         @font-face {
-          font-family: "Kalpurush";
-          src: url("/fonts/Kalpurush.ttf") format("truetype");
+          font-family: "Kalpurush", "Hind Siliguri", "Noto Serif Bengali", sans-serif;
           font-weight: normal;
           font-style: normal;
           font-display: swap;
