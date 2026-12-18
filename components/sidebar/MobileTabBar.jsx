@@ -17,7 +17,6 @@ export default function MobileTabBar({ path }) {
   const { user, profile } = useAuth();
 
   const moreLinks = [
-    ["/admin/calendar", "ক্যালেন্ডার", "calendar"],
     ...menuGroups[0].links,
     ...menuGroups[1].links.filter(([href]) =>
       !["/admin/classes", "/admin/students", "/admin/exams"].includes(href)

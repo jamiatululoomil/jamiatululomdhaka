@@ -43,9 +43,6 @@ export default function AdminSidebar({ path, collapsed, setCollapsed }) {
       <div className="sidebar-scroll">
         <div className="sidebar-caption">MAIN MENU</div>
 
-        {/* ক্যালেন্ডার আলাদা ও সবার উপরে */}
-        
-
         <div className="sidebar-group">
           <h4>{menuGroups[0].title}</h4>
           {menuGroups[0].links.map(([href, label, icon]) => (
@@ -58,6 +55,7 @@ export default function AdminSidebar({ path, collapsed, setCollapsed }) {
           ))}
         </div>
 
+        {/* মার্কস পেজ হাইলাইট সেকশন */}
         <div className="sidebar-marks-section">
           <Link href="/marks" className={linkClass("/marks", "sidebar-marks-link")}
             title={collapsed ? "নম্বর এন্ট্রি" : undefined}>

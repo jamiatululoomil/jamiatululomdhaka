@@ -7,6 +7,7 @@ export const menuGroups = [
       ["/admin/content", "পাতার লেখা", "file"],
       ["/admin/notices", "নোটিশ", "bell"],
       ["/admin/gallery", "গ্যালারি", "image"],
+      ["/admin/calendar", "ক্যালেন্ডার", "calendar"],
       ["/admin/applications", "ভর্তি আবেদন", "users"],
     ],
   },

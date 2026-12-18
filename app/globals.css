@@ -1,3 +1,8 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* তোমার পুরনো CSS কোডগুলো নিচে রাখতে পারো */
 :root {
   --ink: #14201b; --muted: #566660; --line: #dbe2de; --paper: #f7f8f6; --white: #fff;
   --green: #0f4a3a; --green-2: #176b54; --mint: #e6f0ec; --gold: #c4953a; --gold-soft: #f5ead0;
