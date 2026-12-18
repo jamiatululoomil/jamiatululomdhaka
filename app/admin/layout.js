@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
-import { Guard, StaffNav } from "@/components/auth";
 import AdminSidebar from "@/components/sidebar/AdminSidebar";
 import MobileTabBar from "@/components/sidebar/MobileTabBar";
 import "@/components/sidebar/sidebar.css";
@@ -18,7 +17,7 @@ export default function AdminLayout({ children }) {
 
   return (
     <>
-      <StaffNav />
+      
       <Guard admin>
         <div className={`admin premium-admin ${collapsed ? "sidebar-collapsed" : ""} ${mobileOpen ? "mobile-sidebar-open" : ""}`}>
           {mobileOpen && (

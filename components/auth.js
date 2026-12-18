@@ -1,7 +1,7 @@
 "use client";
 import { createContext, useContext, useEffect, useState } from "react";
 import Link from "next/link";
-import { onAuthStateChanged, signOut } from "firebase/auth";
+import { onAuthStateChanged } from "firebase/auth";
 import { doc, getDoc } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
 
@@ -53,52 +53,6 @@ export function AuthProvider({ children }) {
   }, []);
 
   return <AuthContext.Provider value={state}>{children}</AuthContext.Provider>;
-}
-
-export function StaffNav() {
-  const { user, profile, loading } = useAuth();
-  const isAdmin = profile?.role === "admin";
-  const displayLabel = profile?.name
-    ? `${profile.name} (${isAdmin ? "অ্যাডমিন" : "শিক্ষক"})`
-    : isAdmin
-      ? "অ্যাডমিন প্যানেল"
-      : "শিক্ষক পোর্টাল";
-
-  return (
-    <header className="staff-bar no-print" style={navStyles.header}>
-      <div style={navStyles.brandWrap}>
-        <Link href={isAdmin ? "/admin" : "/marks"} className="staff-brand" style={navStyles.brand}>
-          {isAdmin ? "অ্যাডমিন প্যানেল" : "শিক্ষক পোর্টাল"}
-        </Link>
-        {!loading && user && (
-          <span style={navStyles.userBadge} title={user.email || ""}>
-            {displayLabel}
-          </span>
-        )}
-      </div>
-
-      <nav style={navStyles.nav}>
-        <Link href="/" style={navStyles.link}>
-          ওয়েবসাইট দেখুন
-        </Link>
-        {profile && <Link href="/marks" style={navStyles.link}>নম্বর এন্ট্রি</Link>}
-        {isAdmin && <Link href="/admin" style={navStyles.link}>সেটিংস ও অ্যাডমিন</Link>}
-        {user ? (
-          <button
-            type="button"
-            onClick={() => signOut(auth)}
-            style={navStyles.logoutBtn}
-          >
-            লগআউট
-          </button>
-        ) : (
-          <Link href="/login" style={navStyles.loginLink}>
-            লগইন
-          </Link>
-        )}
-      </nav>
-    </header>
-  );
 }
 
 export function Guard({ admin = false, children }) {
@@ -153,62 +107,6 @@ export function Guard({ admin = false, children }) {
 
   return children;
 }
-
-const navStyles = {
-  header: {
-    display: "flex",
-    flexWrap: "wrap",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: "12px",
-    padding: "10px 16px",
-  },
-  brandWrap: {
-    display: "flex",
-    alignItems: "center",
-    gap: "10px",
-    flexWrap: "wrap",
-  },
-  brand: {
-    fontWeight: 700,
-    textDecoration: "none",
-  },
-  userBadge: {
-    fontSize: "0.8rem",
-    padding: "3px 9px",
-    borderRadius: "999px",
-    backgroundColor: "rgba(15, 118, 110, 0.12)",
-    color: "#0f766e",
-    fontWeight: 600,
-  },
-  nav: {
-    display: "flex",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: "12px",
-  },
-  link: {
-    textDecoration: "none",
-    fontSize: "0.92rem",
-    fontWeight: 500,
-  },
-  loginLink: {
-    textDecoration: "none",
-    fontSize: "0.9rem",
-    fontWeight: 600,
-    padding: "5px 12px",
-    borderRadius: "6px",
-    backgroundColor: "#0f766e",
-    color: "#fff",
-  },
-  logoutBtn: {
-    fontSize: "0.88rem",
-    fontWeight: 600,
-    padding: "5px 12px",
-    borderRadius: "6px",
-    cursor: "pointer",
-  },
-};
 
 const guardStyles = {
   card: {
