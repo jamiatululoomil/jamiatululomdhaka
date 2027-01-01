@@ -1,15 +1,15 @@
 "use client";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   addDoc,
   collection,
   deleteDoc,
   doc,
-  getDocs,
   updateDoc,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { getAll, getClasses } from "@/lib/data";
+
 import { toBn, toEn } from "@/lib/result.mjs";
 import { useAction } from "@/components/ui";
 import TeacherSelect from "@/components/TeacherSelect";
@@ -26,45 +26,46 @@ function normalizeExamKeys(keys) {
   return Array.isArray(keys) ? keys : [...ALL_EXAM_KEYS];
 }
 
-function resolveExamKey(exam) {
-  if (exam?.examKey) return exam.examKey;
-  const n = String(exam?.name || "");
-  if (n.includes("১ম")) return "1st";
-  if (n.includes("২য়")) return "2nd";
-  if (n.includes("বার্ষিক")) return "final";
-  return "";
-}
-
 function ClassCard({
   cls,
   index,
   total,
   teachers,
+  isDraggingClass,
+  isDragOverClass,
+  onClassDragStart,
+  onClassDragOver,
+  onClassDrop,
+  onClassDragEnd,
   onTeacherSaved,
   onSaved,
   onDeleted,
-  onMove,
+  onMoveClass,
 }) {
   const [name, setName] = useState(cls.name);
-  const [orderVal, setOrderVal] = useState(String(cls.order ?? index + 1));
   const [subjects, setSubjects] = useState(() =>
-    (cls.subjects || []).map((s) => ({
-      ...s,
-      examKeys: normalizeExamKeys(s.examKeys),
-    }))
+    [...(cls.subjects || [])]
+      .sort((a, b) => (a.order ?? 999) - (b.order ?? 999))
+      .map((s) => ({
+        ...s,
+        examKeys: normalizeExamKeys(s.examKeys),
+      }))
   );
+  const [draggedSubIdx, setDraggedSubIdx] = useState(null);
+  const [dragOverSubIdx, setDragOverSubIdx] = useState(null);
   const { busy, run, view } = useAction();
 
   useEffect(() => {
     setName(cls.name);
-    setOrderVal(String(cls.order ?? index + 1));
     setSubjects(
-      (cls.subjects || []).map((s) => ({
-        ...s,
-        examKeys: normalizeExamKeys(s.examKeys),
-      }))
+      [...(cls.subjects || [])]
+        .sort((a, b) => (a.order ?? 999) - (b.order ?? 999))
+        .map((s) => ({
+          ...s,
+          examKeys: normalizeExamKeys(s.examKeys),
+        }))
     );
-  }, [cls, index]);
+  }, [cls]);
 
   const edit = (i, key, value) =>
     setSubjects(subjects.map((s, j) => (j === i ? { ...s, [key]: value } : s)));
@@ -83,25 +84,46 @@ function ClassCard({
     );
   };
 
+  const reorderSubjects = (fromIdx, toIdx) => {
+    if (
+      fromIdx === null ||
+      toIdx === null ||
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= subjects.length ||
+      toIdx >= subjects.length
+    ) {
+      return;
+    }
+    setSubjects((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  };
+
   const save = () =>
     run(async () => {
-      const numericOrder = Number(toEn(orderVal).trim());
-      if (!Number.isFinite(numericOrder) || numericOrder <= 0) {
-        throw new Error("সঠিক সিরিয়াল নম্বর দিন (যেমন: ১, ২, ৩)।");
-      }
-
-      const clean = subjects.map((s) => ({
+      const clean = subjects.map((s, idx) => ({
         id: s.id,
+        order: idx + 1,
         name: s.name.trim(),
-        full: Number(toEn(s.full)),
-        pass: Number(toEn(s.pass) || NaN),
+        full: Number(toEn(String(s.full))),
+        pass: Number(toEn(String(s.pass))),
         examKeys: normalizeExamKeys(s.examKeys),
       }));
 
       if (
         !name.trim() ||
         clean.some(
-          (s) => !s.name || !(s.full > 0) || !(s.pass >= 0 && s.pass <= s.full)
+          (s) =>
+            !s.name ||
+            !Number.isFinite(s.full) ||
+            !(s.full > 0) ||
+            !Number.isFinite(s.pass) ||
+            !(s.pass >= 0 && s.pass <= s.full)
         )
       ) {
         throw new Error("নাম, পূর্ণ নম্বর ও পাস নম্বর ঠিকমতো দিন।");
@@ -113,40 +135,13 @@ function ClassCard({
         );
       }
 
-      // ১. জামাতের মাস্টার কিতাব সেভ করা
       await updateDoc(doc(db, "classes", cls.id), {
         name: name.trim(),
-        order: numericOrder,
+        order: cls.order ?? index + 1,
         subjects: clean,
       });
 
-      // ২. কনফ্লিক্ট এড়াতে: শুধু অপ্রকাশিত ও আনলক থাকা পরীক্ষাগুলোর কিতাব আপডেট করা
-      const examsSnap = await getDocs(collection(db, "exams"));
-      for (const exDoc of examsSnap.docs) {
-        const ex = exDoc.data();
-        const isLockedOrPublished =
-          ex.publishedClasses?.includes(cls.id) ||
-          ex.lockedClasses?.includes(cls.id);
-
-        if (isLockedOrPublished) continue;
-
-        const key = resolveExamKey(ex);
-        if (!key) continue;
-
-        const filteredForThisExam = clean
-          .filter((s) => s.examKeys.includes(key))
-          .map(({ id, name: sName, full, pass }) => ({
-            id,
-            name: sName,
-            full,
-            pass,
-          }));
-
-        await updateDoc(doc(db, "exams", exDoc.id), {
-          [`examSubjects.${cls.id}`]: filteredForThisExam,
-        });
-      }
-
+      await syncClassSubjectsToExams(cls.id, clean);
       await onSaved();
     }, "সংরক্ষণ ও নির্ধারিত পরীক্ষাসমূহে সিঙ্ক হয়েছে।");
 
@@ -161,14 +156,23 @@ function ClassCard({
   return (
     <div
       className="card"
+      onDragOver={(e) => {
+        e.preventDefault();
+        onClassDragOver(index);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        onClassDrop(index);
+      }}
       style={{
         margin: 0,
         minWidth: 0,
-        border: "1px solid #cbd5e1",
+        border: isDragOverClass ? "2px dashed #2563eb" : "1px solid #cbd5e1",
         borderRadius: "10px",
+        opacity: isDraggingClass ? 0.6 : 1,
+        backgroundColor: isDragOverClass ? "#eff6ff" : "#fff",
       }}
     >
-      {/* কার্ড হেডার: সিরিয়াল ব্যাজ ও পাশাপাশি সরানোর বাটন */}
       <div
         className="row"
         style={{
@@ -179,26 +183,47 @@ function ClassCard({
           borderBottom: "1px solid #e2e8f0",
         }}
       >
-        <span
-          style={{
-            fontWeight: 700,
-            fontSize: "0.85rem",
-            padding: "2px 8px",
-            borderRadius: "999px",
-            backgroundColor: "#eef2ff",
-            color: "#1e3a8a",
-          }}
-        >
-          ধাপ #{toBn(index + 1)} • কিতাব {toBn(subjects.length)}টি
-        </span>
+        <div className="row" style={{ gap: "6px", alignItems: "center" }}>
+          <span
+            draggable
+            onDragStart={(e) => {
+              e.stopPropagation();
+              onClassDragStart(index);
+            }}
+            onDragEnd={onClassDragEnd}
+            title="ড্র্যাগ করে জামাত আগে-পিছে নিন"
+            style={{
+              cursor: "grab",
+              padding: "2px 6px",
+              borderRadius: "6px",
+              backgroundColor: "#f1f5f9",
+              color: "#334155",
+              fontWeight: 700,
+              userSelect: "none",
+            }}
+          >
+            ⋮⋮
+          </span>
+          <span
+            style={{
+              fontWeight: 700,
+              fontSize: "0.85rem",
+              padding: "2px 8px",
+              borderRadius: "999px",
+              backgroundColor: "#eef2ff",
+              color: "#1e3a8a",
+            }}
+          >
+            ধাপ #{toBn(index + 1)} • কিতাব {toBn(subjects.length)}টি
+          </span>
+        </div>
 
         <div className="row" style={{ gap: "4px" }}>
           <button
             type="button"
             className="secondary"
             disabled={busy || index === 0}
-            title="আগে নিন"
-            onClick={() => onMove(index, -1)}
+            onClick={() => onMoveClass(index, -1)}
             style={{ padding: "2px 8px" }}
           >
             ◀
@@ -207,8 +232,7 @@ function ClassCard({
             type="button"
             className="secondary"
             disabled={busy || index === total - 1}
-            title="পরে নিন"
-            onClick={() => onMove(index, 1)}
+            onClick={() => onMoveClass(index, 1)}
             style={{ padding: "2px 8px" }}
           >
             ▶
@@ -216,23 +240,13 @@ function ClassCard({
         </div>
       </div>
 
-      {/* জামাতের নাম ও সিরিয়াল ইনপুট */}
       <div className="row" style={{ gap: "8px", marginBottom: "8px" }}>
-        <label style={{ width: "70px" }}>
-          সিরিয়াল
-          <input
-            className="small"
-            value={orderVal}
-            onChange={(e) => setOrderVal(e.target.value)}
-          />
-        </label>
         <label style={{ flex: 1 }}>
           জামাতের নাম
           <input value={name} onChange={(e) => setName(e.target.value)} />
         </label>
       </div>
 
-      {/* কিতাব তালিকা */}
       {subjects.length > 0 && (
         <div
           style={{
@@ -244,21 +258,66 @@ function ClassCard({
         >
           {subjects.map((s, i) => {
             const activeKeys = normalizeExamKeys(s.examKeys);
+            const isOverSub = dragOverSubIdx === i && draggedSubIdx !== i;
 
             return (
               <div
                 key={s.id}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (draggedSubIdx !== null && dragOverSubIdx !== i) {
+                    setDragOverSubIdx(i);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  reorderSubjects(draggedSubIdx, i);
+                  setDraggedSubIdx(null);
+                  setDragOverSubIdx(null);
+                }}
                 style={{
                   padding: "6px",
-                  border: "1px solid #e2e8f0",
+                  border: isOverSub ? "2px dashed #2563eb" : "1px solid #e2e8f0",
                   borderRadius: "6px",
-                  backgroundColor: "#f8fafc",
+                  backgroundColor: isOverSub ? "#eff6ff" : "#f8fafc",
+                  opacity: draggedSubIdx === i ? 0.65 : 1,
                 }}
               >
-                <div
-                  className="row"
-                  style={{ gap: "6px", alignItems: "flex-end" }}
-                >
+                <div className="row" style={{ gap: "6px", alignItems: "flex-end" }}>
+                  <span
+                    draggable
+                    onDragStart={(e) => {
+                      e.stopPropagation();
+                      setDraggedSubIdx(i);
+                    }}
+                    onDragEnd={() => {
+                      setDraggedSubIdx(null);
+                      setDragOverSubIdx(null);
+                    }}
+                    title="ড্র্যাগ করে কিতাবের সিরিয়াল বদলান"
+                    style={{
+                      cursor: "grab",
+                      padding: "6px 4px",
+                      color: "#475569",
+                      fontWeight: 700,
+                      userSelect: "none",
+                    }}
+                  >
+                    ⋮⋮
+                  </span>
+                  <span
+                    style={{
+                      fontSize: "0.78rem",
+                      fontWeight: 700,
+                      color: "#334155",
+                      paddingBottom: "8px",
+                      minWidth: "24px",
+                    }}
+                  >
+                    {toBn(i + 1)}.
+                  </span>
                   <label style={{ flex: 1 }}>
                     কিতাব
                     <input
@@ -295,7 +354,6 @@ function ClassCard({
                   </button>
                 </div>
 
-                {/* ৩টি পরীক্ষার চেকবক্স: আনচেক করলে ওই পরীক্ষার মাস্টার কিতাব হবে না */}
                 <div
                   style={{
                     display: "flex",
@@ -358,11 +416,7 @@ function ClassCard({
         </div>
       )}
 
-      {/* কার্ড ফুটার বাটনসমূহ */}
-      <div
-        className="row"
-        style={{ gap: "6px", flexWrap: "wrap", marginTop: "6px" }}
-      >
+      <div className="row" style={{ gap: "6px", flexWrap: "wrap", marginTop: "6px" }}>
         <button
           type="button"
           className="secondary"
@@ -384,12 +438,7 @@ function ClassCard({
         <button type="button" disabled={busy} onClick={save}>
           সংরক্ষণ
         </button>
-        <button
-          type="button"
-          className="danger"
-          disabled={busy}
-          onClick={removeClass}
-        >
+        <button type="button" className="danger" disabled={busy} onClick={removeClass}>
           ডিলিট
         </button>
       </div>
@@ -402,7 +451,8 @@ export default function Classes() {
   const [classes, setClasses] = useState([]);
   const [teachers, setTeachers] = useState([]);
   const [name, setName] = useState("");
-  const [orderInput, setOrderInput] = useState("");
+  const [draggedClassIdx, setDraggedClassIdx] = useState(null);
+  const [dragOverClassIdx, setDragOverClassIdx] = useState(null);
   const { busy, run, view } = useAction();
 
   const load = async () => {
@@ -422,39 +472,37 @@ export default function Classes() {
     run(() => Promise.all([load(), loadTeachers()]));
   }, []);
 
-  const nextDefaultOrder = useMemo(() => classes.length + 1, [classes.length]);
-
   function add(e) {
     e.preventDefault();
     run(async () => {
       if (!name.trim()) throw new Error("জামাতের নাম দিন।");
-      const parsedOrder = orderInput.trim()
-        ? Number(toEn(orderInput).trim())
-        : nextDefaultOrder;
-
-      if (!Number.isFinite(parsedOrder) || parsedOrder <= 0) {
-        throw new Error("সঠিক সিরিয়াল নম্বর দিন।");
-      }
-
       await addDoc(collection(db, "classes"), {
         name: name.trim(),
-        order: parsedOrder,
+        order: classes.length + 1,
         subjects: [],
       });
       setName("");
-      setOrderInput("");
       await load();
     }, "নতুন জামাত যুক্ত হয়েছে।");
   }
 
-  const moveCard = (index, direction) => {
-    const targetIndex = index + direction;
-    if (targetIndex < 0 || targetIndex >= classes.length) return;
+  const applyClassReorder = (fromIndex, toIndex) => {
+    if (
+      fromIndex === null ||
+      toIndex === null ||
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= classes.length ||
+      toIndex >= classes.length
+    ) {
+      return;
+    }
 
     run(async () => {
       const reordered = [...classes];
-      const [moved] = reordered.splice(index, 1);
-      reordered.splice(targetIndex, 0, moved);
+      const [moved] = reordered.splice(fromIndex, 1);
+      reordered.splice(toIndex, 0, moved);
 
       await Promise.all(
         reordered.map((c, idx) =>
@@ -465,23 +513,17 @@ export default function Classes() {
     }, "জামাতের সিরিয়াল আপডেট হয়েছে।");
   };
 
+  const moveClass = (index, direction) => {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= classes.length) return;
+    applyClassReorder(index, targetIndex);
+  };
+
   return (
     <>
-      <h1>জামাত ও কিতাব (সিরিয়াল অনুযায়ী)</h1>
+      <h1>জামাত ও কিতাব (ড্র্যাগ করে সিরিয়াল সাজান)</h1>
 
-      <form
-        className="card row"
-        onSubmit={add}
-        style={{ alignItems: "flex-end" }}
-      >
-        <label style={{ width: "110px" }}>
-          সিরিয়াল নম্বর
-          <input
-            value={orderInput}
-            onChange={(e) => setOrderInput(e.target.value)}
-            placeholder={toBn(nextDefaultOrder)}
-          />
-        </label>
+      <form className="card row" onSubmit={add} style={{ alignItems: "flex-end" }}>
         <label style={{ flex: 1 }}>
           নতুন জামাত
           <input
@@ -498,8 +540,7 @@ export default function Classes() {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns:
-            "repeat(auto-fill, minmax(min(340px, 100%), 1fr))",
+          gridTemplateColumns: "repeat(auto-fill, minmax(min(340px, 100%), 1fr))",
           alignItems: "start",
           gap: "14px",
           paddingBottom: "12px",
@@ -513,10 +554,27 @@ export default function Classes() {
             index={idx}
             total={classes.length}
             teachers={teachers}
+            isDraggingClass={draggedClassIdx === idx}
+            isDragOverClass={dragOverClassIdx === idx && draggedClassIdx !== idx}
+            onClassDragStart={(i) => setDraggedClassIdx(i)}
+            onClassDragOver={(i) => {
+              if (draggedClassIdx !== null && dragOverClassIdx !== i) {
+                setDragOverClassIdx(i);
+              }
+            }}
+            onClassDrop={(i) => {
+              applyClassReorder(draggedClassIdx, i);
+              setDraggedClassIdx(null);
+              setDragOverClassIdx(null);
+            }}
+            onClassDragEnd={() => {
+              setDraggedClassIdx(null);
+              setDragOverClassIdx(null);
+            }}
             onTeacherSaved={loadTeachers}
             onSaved={load}
             onDeleted={load}
-            onMove={moveCard}
+            onMoveClass={moveClass}
           />
         ))}
       </div>
