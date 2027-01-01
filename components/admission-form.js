@@ -6,10 +6,11 @@ import { MODES, newAppNo, validateApplication } from "@/lib/apply.mjs";
 import { toBn } from "@/lib/result.mjs";
 import { useAction } from "@/components/ui";
 import { useSite } from "@/components/site";
+import { findClass } from "@/lib/matchClass.mjs";
 
 const EMPTY = { name: "", father: "", mother: "", dob: "", classId: "", mode: "", phone: "", address: "", prevSchool: "", note: "", website: "" };
 
-export default function AdmissionForm() {
+export default function AdmissionForm({ choice }) {
   const site = useSite();
   const [classes, setClasses] = useState([]);
   const [f, setF] = useState(EMPTY);
@@ -22,12 +23,17 @@ export default function AdmissionForm() {
   function submit(event) {
     event.preventDefault();
     run(async () => {
-      const { errors, data } = validateApplication(f, classes);
+      const cls = findClass(classes, choice.className);
+      if (!cls) throw new Error(`"${choice.className}" জামাতটি মাদরাসার জামাত তালিকায় পাওয়া যায়নি।`);
+      // থাকার ধরন আর নেওয়া হয় না। যাচাই পার করতে একটি মান দিয়ে পরে ফাঁকা করা হয়।
+      const input = { ...f, classId: cls.id, mode: MODES[0], dob: choice.birthDate || f.dob };
+      const { errors, data } = validateApplication(input, classes);
       if (errors.length) throw new Error(errors.join("\n"));
       const appNo = newAppNo();
       // লুকানো ঘর পূরণ হলে এটি রোবট। জমা না নিয়েই সফল দেখানো হয়।
-      if (!f.website) await submitApplication({ ...data, appNo });
-      setDone({ ...data, appNo });
+      const application = { ...data, mode: "", appNo };
+      if (!f.website) await submitApplication(application);
+      setDone(application);
     });
   }
 
@@ -45,7 +51,6 @@ export default function AdmissionForm() {
             <dt>ছাত্রের নাম</dt><dd>{done.name}</dd>
             <dt>পিতার নাম</dt><dd>{done.father}</dd>
             <dt>জামাত</dt><dd>{done.className}</dd>
-            <dt>ধরন</dt><dd>{done.mode}</dd>
             <dt>মোবাইল</dt><dd>{toBn(done.phone)}</dd>
           </dl>
           <p className="muted">আবেদন জমা হয়েছে। এই নম্বরটি সংরক্ষণ করুন। মাদরাসা থেকে মোবাইলে যোগাযোগ করা হবে।</p>
@@ -63,19 +68,8 @@ export default function AdmissionForm() {
       <label>ছাত্রের নাম *<input required autoComplete="name" {...bind("name")} /></label>
       <label>পিতার নাম *<input required {...bind("father")} /></label>
       <label>মাতার নাম<input {...bind("mother")} /></label>
-      <label>জন্মতারিখ *<input type="date" required {...bind("dob")} /></label>
-      <label>ভর্তি হতে চান যে জামাতে *
-        <select {...bind("classId")}>
-          <option value="">বাছাই করুন</option>
-          {classes.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-        </select>
-      </label>
-      <label>থাকার ধরন *
-        <select {...bind("mode")}>
-          <option value="">বাছাই করুন</option>
-          {MODES.map((m) => <option key={m} value={m}>{m}</option>)}
-        </select>
-      </label>
+      {/* ওপরে জন্মতারিখ দিয়ে থাকলে এখানে আর চাওয়া হয় না */}
+      {!choice.birthDate && <label>জন্মতারিখ *<input type="date" required {...bind("dob")} /></label>}
       <label>অভিভাবকের মোবাইল *<input type="tel" inputMode="tel" autoComplete="tel" placeholder="01XXXXXXXXX" {...bind("phone")} /></label>
       <label>আগের প্রতিষ্ঠান (থাকলে)<input {...bind("prevSchool")} /></label>
       <label className="span-2">ঠিকানা *<textarea rows={3} {...bind("address")} /></label>
