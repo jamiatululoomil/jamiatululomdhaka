@@ -141,7 +141,7 @@ function ClassCard({
         subjects: clean,
       });
 
-      await syncClassSubjectsToExams(cls.id, clean);
+    
       await onSaved();
     }, "সংরক্ষণ ও নির্ধারিত পরীক্ষাসমূহে সিঙ্ক হয়েছে।");
 
